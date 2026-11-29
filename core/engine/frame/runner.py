@@ -449,8 +449,8 @@ class FrameRunner(BlockSizing, GraphEvaluation):
                     min_interval=1.5,
                 )
             else:
-                if graph.preview_task_ids:
-                    return False
+                if graph.preview_task_ids or getattr(graph, "auto_preview_passthrough_specs", None):
+                    return True  # only previews: nothing to write, but the audio still plays
                 utils.log_throttled(
                     f"missing_keys:{graph_key}",
                     f"No output keys for source '{getattr(graph, 'source_uid', '')}'. Skipping write this frame.",
@@ -629,20 +629,13 @@ class FrameRunner(BlockSizing, GraphEvaluation):
             auto_ids or (getattr(graph, "preview_task_ids", []) or [])
         )
         if (not manual_ids) and passthrough_specs:
-            # Prefer this frame's source chunk; evaluating late gives the prefetcher time to fill.
+            # Each tap reads the socket it is linked to: a task that ran this frame returns its
+            # cached output for it, and evaluating late gives the prefetcher time to fill.
             for src_task_id, src_sock_idx in passthrough_specs:
                 src_task = graph.tasks.get(str(src_task_id))
                 if not isinstance(src_task, SourceTask):
                     continue
-                raw_chunk = self.engine.preview._task_current_chunk_for_frame(src_task, self.engine.current_frame)
-                if raw_chunk is None:
-                    try:
-                        t0 = time.perf_counter()
-                        raw_chunk = src_task.get_output(self.engine.current_frame, int(src_sock_idx))
-                        self.engine.diagnostics._perf_add("preview", time.perf_counter() - t0)
-                    except Exception as exc:
-                        utils.note_swallowed("runner.FrameRunner._collect_graph_preview", exc)
-                        raw_chunk = None
+                raw_chunk = self._preview_input(src_task, int(src_sock_idx), "runner.FrameRunner._collect_graph_preview")
                 if raw_chunk is not None and self.engine.preview._chunk_is_unmasked_audio(raw_chunk):
                     # The whole frame of audio is pushed; the monitor's feeder paces it.
                     preview_chunks.append(raw_chunk)
@@ -660,24 +653,24 @@ class FrameRunner(BlockSizing, GraphEvaluation):
                 if upstream_task is None:
                     continue
                 sock_idx = int(getattr(conn, "socket_index", 0) or 0)
-                upstream_chunk = self.engine.preview._task_current_chunk_for_frame(
-                    upstream_task, self.engine.current_frame
-                )
-                if upstream_chunk is None:
-                    try:
-                        t0 = time.perf_counter()
-                        upstream_chunk = upstream_task.get_output(
-                            self.engine.current_frame, sock_idx
-                        )
-                        self.engine.diagnostics._perf_add("preview", time.perf_counter() - t0)
-                    except Exception as exc:
-                        utils.note_swallowed("runner.FrameRunner._collect_graph_preview#2", exc)
-                        upstream_chunk = None
+                # The linked socket: a splitter's band, not the first chunk of its outputs.
+                upstream_chunk = self._preview_input(upstream_task, sock_idx, "runner.FrameRunner._collect_graph_preview#2")
                 if upstream_chunk is not None:
                     if self.engine.preview._submit_preview_work(preview_task, upstream_chunk):
                         # Worker owns the push; mark preview as active so
                         # the monitor is not cleared this frame.
                         ctx.preview_pushed = True
+
+    def _preview_input(self, task, socket_idx: int, where: str):
+        """The output of *task* on *socket_idx* for this frame; None when it fails."""
+        try:
+            t0 = time.perf_counter()
+            value = task.get_output(self.engine.current_frame, int(socket_idx))
+            self.engine.diagnostics._perf_add("preview", time.perf_counter() - t0)
+            return value
+        except Exception as exc:
+            utils.note_swallowed(where, exc)
+            return None
 
     def _commit_graph_results(self, graph, graph_key, results, ctx):
         geometry_proxy_names = ctx.geometry_proxy_names

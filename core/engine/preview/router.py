@@ -129,20 +129,6 @@ class PreviewRouter:
                 return False
         return True
 
-    @staticmethod
-    def _task_current_chunk_for_frame(task: Any, frame_index: int):
-        try:
-            chunk_frame = utils.as_int(getattr(task, "_current_chunk_frame", None), -1)
-        except Exception as exc:
-            utils.note_swallowed("router.PreviewRouter._task_current_chunk_for_frame", exc)
-            chunk_frame = -1
-        if chunk_frame != int(frame_index):
-            return None
-        chunk = getattr(task, "_current_chunk", None)
-        if hasattr(chunk, "mono") and hasattr(chunk, "sample_rate"):
-            return chunk
-        return None
-
     def _start_preview_worker(self):
         if self._preview_worker_thread is not None and self._preview_worker_thread.is_alive():
             return

@@ -29,9 +29,7 @@ class ACEAudioTask:
         self.inputs: Dict[int, TaskConnection] = {} 
         self.cached_output: Any = None
         self.last_frame_processed = -1
-        self._current_chunk: Optional[AudioChunk] = None
-        self._current_chunk_frame: int = -1
-        
+
         self.silence_buffer = np.zeros(block_size, dtype=np.float32)
         
         self.source_context = None
@@ -145,9 +143,7 @@ class ACEAudioTask:
         return self.cached_output
 
     def _tag_output_frame(self, value, frame_index: int):
-        current_chunk = self._tag_output_frame_recursive(value, frame_index)
-        self._current_chunk = current_chunk
-        self._current_chunk_frame = int(frame_index) if current_chunk is not None else -1
+        self._tag_output_frame_recursive(value, frame_index)
 
     def _tag_output_frame_recursive(self, value, frame_index: int) -> Optional[AudioChunk]:
         if isinstance(value, AudioChunk):

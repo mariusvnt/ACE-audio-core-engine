@@ -30,16 +30,18 @@ class TestPreviewPassthrough(unittest.TestCase):
         mono = (0.5 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
         chunk = chunk_mod.AudioChunk(mono, np.stack([mono, mono]), 48000, lineage=("src",))
 
+        # The source ran this frame: its output is cached.
         source_task = source_mod.SourceTask.__new__(source_mod.SourceTask)
-        source_task._current_chunk = chunk
-        source_task._current_chunk_frame = 7
+        source_task.cached_output = chunk
+        source_task.last_frame_processed = 7
+        source_task.silence_buffer = np.zeros(256, dtype=np.float32)
 
         router = router_mod.PreviewRouter
         engine = types.SimpleNamespace(
             current_frame=7,
+            diagnostics=types.SimpleNamespace(_perf_add=lambda *_args: None),
             preview=types.SimpleNamespace(
                 _start_preview_worker=lambda: None,
-                _task_current_chunk_for_frame=router._task_current_chunk_for_frame,
                 _chunk_is_unmasked_audio=router._chunk_is_unmasked_audio,
             ),
         )

@@ -290,6 +290,76 @@ def _check_viewer_previews_audio(addon_key, scene, engine):
         bpy.data.node_groups.remove(tree)
 
 
+def _write_two_tone_wav(path, seconds=3.0, sample_rate=48000, low_hz=220.0, high_hz=3000.0):
+    """A mono 16-bit WAV of two equal sines, one either side of 1 kHz."""
+    import array
+    import math
+    import wave
+
+    samples = array.array("h")
+    for i in range(int(seconds * sample_rate)):
+        t = i / sample_rate
+        samples.append(int(32767 * 0.3 * (math.sin(2.0 * math.pi * low_hz * t) + math.sin(2.0 * math.pi * high_hz * t))))
+    with wave.open(path, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(sample_rate)
+        wav.writeframes(samples.tobytes())
+
+
+def _check_band_preview_plays_its_band(addon_key, scene, engine, src):
+    """An Audio Preview node on a splitter's top band plays that band: nothing left below its lower edge."""
+    import time
+
+    import numpy as np
+
+    tmp_dir = tempfile.mkdtemp(prefix="ace_smoke_band_")
+    wav_path = os.path.join(tmp_dir, "two_tones.wav")
+    _write_two_tone_wav(wav_path)
+    saved = (src.source_type, src.filepath, scene.frame_start, scene.frame_end)
+    engine.bake.store.clear(str(src.stable_id))  # a baked source writes its bake and previews nothing
+    src.source_type = "FILE"
+    src.filepath = wav_path
+    scene.frame_start, scene.frame_end = 1, 72
+    obj, tree = _new_gn_tree(scene, "ACE_Smoke_BandPreview")
+    submitted = []
+    original_submit = engine.preview._submit_preview_work
+    try:
+        source = _add_ace_node(addon_key, tree, "input", "src", "Source")
+        split = _add_ace_node(addon_key, tree, "audio", "frequency_splitter", "Splitter")
+        preview = _add_ace_node(addon_key, tree, "output", "preview_sink", "Preview")
+        tree.links.new(source.outputs["Audio"], split.inputs[0])
+        split.inputs[1].default_value = 1000.0
+        tree.links.new(split.outputs[1], preview.inputs[0])
+        engine.compiler.compile_scene_frontends(scene)
+        manual = [t for g in engine.graphs.values() for t in g.manual_preview_task_ids]
+        _assert(manual, "The Audio Preview node compiled to no preview")
+        engine.preview._submit_preview_work = lambda task, chunk: (submitted.append((task, chunk)), True)[1]
+        engine._is_animation_playing = lambda: True
+        engine._is_timeline_moving = lambda: True
+        for frame in range(20, 40):
+            scene.frame_set(frame)
+            time.sleep(0.01)  # the preview is evaluated at most every few milliseconds
+    finally:
+        engine.preview._submit_preview_work = original_submit
+        for name in ("_is_animation_playing", "_is_timeline_moving"):
+            engine.__dict__.pop(name, None)
+        bpy.data.objects.remove(obj, do_unlink=True)
+        bpy.data.node_groups.remove(tree)
+        src.source_type, src.filepath, scene.frame_start, scene.frame_end = saved
+    _assert(len(submitted) >= 5, f"Only {len(submitted)} preview chunks were submitted")
+    bounds = tuple(round(float(v)) for v in submitted[-1][1].band_hz_bounds)
+    _assert(bounds[0] == 1000, f"The preview got the band {bounds}, not the one from 1 kHz up")
+    task = submitted[-1][0]
+    played = [task.process({0: chunk}) for _task, chunk in submitted]  # in order, so the filters settle
+    mono = np.asarray(played[-1].mono, dtype=np.float64)
+    spectrum = np.abs(np.fft.rfft(mono * np.hanning(mono.size))) ** 2
+    freqs = np.fft.rfftfreq(mono.size, 1.0 / float(played[-1].sample_rate))
+    below = float(spectrum[freqs < 700.0].sum()) / max(float(spectrum.sum()), 1e-20)
+    _assert(below < 0.02, f"{below:.1%} of the top band's preview is below 700 Hz")
+    print(f"[ACE smoke] band preview: band {bounds}, {below:.2%} of its energy below 700 Hz")
+
+
 def _check_computed_link_values(addon_key, scene):
     """Values computed for a linked input match what Blender's own evaluation gives."""
     driven = importlib.import_module(f"{addon_key}.nodes.driven_values")
@@ -2785,6 +2855,7 @@ def main():
     _check_selection_follows_sources(addon_key, scene)
     _check_new_source_takes_input_name(addon_key, scene)
     _check_viewer_previews_audio(addon_key, scene, engine)
+    _check_band_preview_plays_its_band(addon_key, scene, engine, src)
     _check_cosmetic_edits_do_not_recompile(addon_key, scene, engine)
     _check_source_list_instances(addon_key, scene, engine)
     _check_group_rebuild_keeps_input_values(addon_key, scene)
