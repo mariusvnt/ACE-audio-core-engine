@@ -74,7 +74,7 @@ Uses of one node share its sink names. When they compute different values (a
 group input that differs per use), two signals claim one sink: the use first
 in id order keeps it, and the conflict is logged, named in the *Operators*
 panel, and explained on the node when it is selected. Names per use are
-FUTURE.md §3.
+FUTURE.md §4.
 
 ## 2. Packages
 
