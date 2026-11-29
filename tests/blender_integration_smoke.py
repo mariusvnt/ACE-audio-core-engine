@@ -307,8 +307,29 @@ def _write_two_tone_wav(path, seconds=3.0, sample_rate=48000, low_hz=220.0, high
         wav.writeframes(samples.tobytes())
 
 
+def _settle_compiles(addon_key, engine, scene, timeout_s=10.0):
+    """Run frames and the compile poll until 0.5 s pass with no compile.
+
+    A new file's probe recompiles once, to the file's own sample rate, which changes its signals.
+    """
+    import time
+
+    handlers_mod = importlib.import_module(f"{addon_key}.core.engine.handlers")
+    t_settle = last_change = time.monotonic()
+    marker = engine.compiler._last_compile_time
+    while time.monotonic() - last_change < 0.5 and time.monotonic() - t_settle < timeout_s:
+        scene.frame_set(1 + int((time.monotonic() - t_settle) * 24) % 24)
+        handlers_mod.auto_compile_timer()
+        if engine.compiler._last_compile_time != marker:
+            marker, last_change = engine.compiler._last_compile_time, time.monotonic()
+        time.sleep(1.0 / 24.0)
+
+
 def _check_band_preview_plays_its_band(addon_key, scene, engine, src):
-    """An Audio Preview node on a splitter's top band plays that band: nothing left below its lower edge."""
+    """An Audio Preview node on a splitter's top band plays that band: nothing left below its lower edge.
+
+    The source's values are baked, as a file source's are once it has played: the preview still plays.
+    """
     import time
 
     import numpy as np
@@ -317,7 +338,7 @@ def _check_band_preview_plays_its_band(addon_key, scene, engine, src):
     wav_path = os.path.join(tmp_dir, "two_tones.wav")
     _write_two_tone_wav(wav_path)
     saved = (src.source_type, src.filepath, scene.frame_start, scene.frame_end)
-    engine.bake.store.clear(str(src.stable_id))  # a baked source writes its bake and previews nothing
+    engine.bake.store.clear(str(src.stable_id))
     src.source_type = "FILE"
     src.filepath = wav_path
     scene.frame_start, scene.frame_end = 1, 72
@@ -331,8 +352,16 @@ def _check_band_preview_plays_its_band(addon_key, scene, engine, src):
         tree.links.new(source.outputs["Audio"], split.inputs[0])
         split.inputs[1].default_value = 1000.0
         tree.links.new(split.outputs[1], preview.inputs[0])
+        rms = _add_ace_node(addon_key, tree, "audio", "loudness", "RMS", mode="rms")
+        tree.links.new(source.outputs["Audio"], rms.inputs["Audio"])
         engine.compiler.compile_scene_frontends(scene)
-        manual = [t for g in engine.graphs.values() for t in g.manual_preview_task_ids]
+        _settle_compiles(addon_key, engine, scene)
+        _assert(engine.bake.bake_source_to_cache(src, tree=tree, scene=scene), "Bake did not start")
+        _wait_bake(engine, src)
+        graph = engine.graphs[str(src.stable_id)]
+        _assert(graph.output_attr_keys and set(graph.output_attr_keys) <= set(graph.baked_attr_keys or ()),
+                f"Not every value is baked: {graph.output_attr_keys} vs {graph.baked_attr_keys}")
+        manual = list(graph.manual_preview_task_ids)
         _assert(manual, "The Audio Preview node compiled to no preview")
         engine.preview._submit_preview_work = lambda task, chunk: (submitted.append((task, chunk)), True)[1]
         engine._is_animation_playing = lambda: True
@@ -346,6 +375,7 @@ def _check_band_preview_plays_its_band(addon_key, scene, engine, src):
             engine.__dict__.pop(name, None)
         bpy.data.objects.remove(obj, do_unlink=True)
         bpy.data.node_groups.remove(tree)
+        engine.bake.store.clear(str(src.stable_id))
         src.source_type, src.filepath, scene.frame_start, scene.frame_end = saved
     _assert(len(submitted) >= 5, f"Only {len(submitted)} preview chunks were submitted")
     bounds = tuple(round(float(v)) for v in submitted[-1][1].band_hz_bounds)
@@ -2726,17 +2756,8 @@ def _check_dropped_frames_match_bake(addon_key, engine, scene, src):
         tree.links.new(source.outputs["Audio"], lufs.inputs["Audio"])
         tree.links.new(source.outputs["Audio"], transient.inputs["Audio"])
         engine.compiler.compile_scene_frontends(scene)
-        # The file's probe recompiles once, to the file's own sample rate: let it happen first.
         import time
-        handlers_mod = importlib.import_module(f"{addon_key}.core.engine.handlers")
-        t_settle = last_change = time.monotonic()
-        marker = engine.compiler._last_compile_time
-        while time.monotonic() - last_change < 0.5 and time.monotonic() - t_settle < 10.0:
-            scene.frame_set(1 + int((time.monotonic() - t_settle) * 24) % 24)
-            handlers_mod.auto_compile_timer()
-            if engine.compiler._last_compile_time != marker:
-                marker, last_change = engine.compiler._last_compile_time, time.monotonic()
-            time.sleep(1.0 / 24.0)
+        _settle_compiles(addon_key, engine, scene)
         scene.frame_set(scene.frame_end)  # away from frame 1, so playing from it starts fresh
         keys = list(engine.graphs[str(src.stable_id)].output_attr_keys)
         played = {}

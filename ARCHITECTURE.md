@@ -523,8 +523,9 @@ covered by local DSP.
   beat's phase is `(Seconds - Downbeat) * BPM / 60`. A live input writes 0.
 - **Preview.** Audio comes from manual preview sinks, or from links to the
   tree's audio output when there is none. Each reads the output socket it is
-  linked to (a splitter's band, not its first one), and a tree that writes
-  no values still previews. A source with a Sequencer strip is played by
+  linked to (a splitter's band, not its first one). A tree that writes no
+  values still previews, and so does a source whose values are all baked:
+  its preview branch runs on its own. A source with a Sequencer strip is played by
   Blender, so it is not passed through again (§7, Sequencer strip).
   Branches are mixed, limited and played only while the timeline plays. A
   feeder thread paces delivery at the device block rate because Blender

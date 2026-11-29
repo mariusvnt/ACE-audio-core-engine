@@ -255,6 +255,9 @@ class FrameRunner(BlockSizing, GraphEvaluation):
             return
         self._sync_graph_schema(graph, graph_key, ctx)
         if self._write_baked_results(graph, graph_key, ctx):
+            if ctx.preview_eval_due and self._graph_previews(graph):
+                # Every value is baked, but the preview is audio: its branch runs on its own.
+                self._collect_graph_preview(graph, ctx)
             return
         source_type = str(getattr(getattr(graph, "source_context", None), "source_type", "") or "")
         if method_for(source_type, ctx.clock, baked=False) is Method.HOLD:
@@ -672,6 +675,15 @@ class FrameRunner(BlockSizing, GraphEvaluation):
                         # Worker owns the push; mark preview as active so
                         # the monitor is not cleared this frame.
                         ctx.preview_pushed = True
+
+    @staticmethod
+    def _graph_previews(graph) -> bool:
+        """True when the graph has a preview sink or a passthrough tap."""
+        return bool(
+            getattr(graph, "preview_task_ids", None)
+            or getattr(graph, "manual_preview_task_ids", None)
+            or getattr(graph, "auto_preview_passthrough_specs", None)
+        )
 
     def _preview_input(self, task, socket_idx: int, where: str):
         """The output of *task* on *socket_idx* for this frame; None when it fails."""
