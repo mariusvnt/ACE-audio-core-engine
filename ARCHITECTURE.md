@@ -197,11 +197,14 @@ source gets it:
   its history are read from the file). A stateful task declares how many
   frames it needs to forget the past (`settle_frames`): Loudness in LUFS and
   Peak modes (its Window and filters), Transient (64 frames). When its last
-  frame is not the previous one (a jump, a rewind, frames dropped in
-  playback, a task started mid-timeline), the frame runner resets it and
-  replays up to 4 s before the target through the stateful tasks and what
-  feeds them, writing nothing, never before `frame_start`. Live inputs are
-  not replayed.
+  frame is not the previous one (a jump, a rewind, a task started
+  mid-timeline), the frame runner resets it and replays up to 4 s before the
+  target through the stateful tasks and what feeds them, writing nothing,
+  never before `frame_start`. A few frames skipped going forward (playback
+  dropping frames under *Sync to Audio*) are caught up instead: when every
+  such task last computed the same frame, and the gap is no longer than its
+  settle, only the skipped frames run, with no reset, so the values are what
+  playing every frame computes. Live inputs are not replayed.
 - **Controllers** follow Blender's simulation rules (probed on 5.2). A frame
   in the simulation cache or a bake is exact. A jump ahead past the cache, or
   a frame skipped in playback, takes one step from the last state: a step
@@ -422,6 +425,26 @@ covered by local DSP.
   when selected. An ACE node with no row (it reads no source) selected in the
   Node Editor shows in the panel until a row is selected. *Audio Inputs* and a selected node's sink conflicts read
   only the compiled model (`ui/panel/instances.py`).
+- **Sequencer strip** (`core/sequencer.py`). *Add to Sequencer* in Audio
+  Inputs adds a file source's sound strip at `frame_start`, where ACE reads
+  the file's sample 0, on the lowest channel free over its length (Blender
+  lets a script stack strips, so ACE picks the channel). The strip carries
+  `["ace_source_id"]`, and ACE finds it by that tag only. A new file path
+  replaces its sound on the same channel; switching the source to Live, or
+  removing it, removes its strip; a strip the user deletes stays deleted.
+  Trimming either end keeps the sound in place; sliding the strip, or
+  offsetting its sound, moves it from where ACE reads, which the panel and
+  the render notes say, with *Snap Back*. Blender plays and renders the strip
+  as ordinary scene data: an FFmpeg video with an audio codec mixes it in
+  (Post Processing › Sequencer must be on; probed on 5.2, the 3D scene still
+  renders under a Sequencer of sound strips only). A source with a strip gets
+  no Group Output passthrough preview. While a preview plays through ACE's
+  monitor (`preview_task_ids`), ACE mutes its strips and flags each one it
+  muted (`["ace_muted"]`), unmutes only those, never mutes in a render (a
+  muted strip renders silent), and unmutes them all when disabled; *Mute
+  Strips During Preview* in Engine Settings turns it off. Which sources have
+  a strip is compared on every depsgraph update of the scene: a strip
+  deleted or copied in the Sequencer recompiles, ACE's own mute writes don't.
 - **Shared memory.** Completed jobs are drained on a timer only while playback
   is paused; during playback the frame handler drains them, and an extra drain
   would add pipe reads to the frame.
@@ -499,9 +522,13 @@ covered by local DSP.
   `frame_start`, so it is `frame_start / fps` plus its time in the file, and a
   beat's phase is `(Seconds - Downbeat) * BPM / 60`. A live input writes 0.
 - **Preview.** Audio comes from manual preview sinks, or from links to the
-  tree's audio output when there is none. Branches are mixed, limited and
-  played only while the timeline plays. A feeder thread paces delivery at the
-  device block rate because Blender timers jitter.
+  tree's audio output when there is none. Each reads the output socket it is
+  linked to (a splitter's band, not its first one), and a tree that writes
+  no values still previews. A source with a Sequencer strip is played by
+  Blender, so it is not passed through again (§7, Sequencer strip).
+  Branches are mixed, limited and played only while the timeline plays. A
+  feeder thread paces delivery at the device block rate because Blender
+  timers jitter.
 - **Bake** (`core/engine/bake.py`, `core/bake_store.py`). A file source's
   outputs are computed over the frame range on a thread, on a fresh copy of
   its graph (`fresh_graph_copy`: new tasks, snapshots of the source and
@@ -643,9 +670,10 @@ and nothing when its branch has an open pull request, which already tests it.
 - Eevee reads View Layer attributes at half precision (about 1e-4), live or
   baked; Cycles reads them exactly.
 - An unbaked playback can drop frames (Blender's default *Sync to Audio*):
-  stateful nodes settle after each jump, so they are close, not exact. A baked
-  source, or a live session, is exact. Controllers time their steps with
-  Scene Time, so a skipped frame costs them only the input of that frame.
+  stateful nodes catch up a short gap exactly, and settle after a longer one,
+  close, not exact. A baked source, or a live session, is exact. Controllers
+  time their steps with Scene Time, so a skipped frame costs them only the
+  input of that frame.
 - A controller renders exactly over a range rendered from its first frame,
   cached or not; a single frame renders exactly only if playback cached it.
 - Controllers in shaders: only those directly in a material's, the World's

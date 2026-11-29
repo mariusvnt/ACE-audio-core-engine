@@ -25,6 +25,9 @@ Overview
   bake a file over the frame range into the .blend itself. A baked scene
   renders exactly what playback shows, even on a computer without ACE, and a
   Bake node placed after ACE nodes records exactly what playback computes.
+- **Sound in Blender**: *Add to Sequencer* puts a file source in the Video
+  Sequencer, lined up with what ACE measures, so playback has sound and a
+  rendered video carries the soundtrack.
 - **Live**: a live session plays every frame, never drops one and never loops,
   and can be recorded as a take to render the show later.
 
