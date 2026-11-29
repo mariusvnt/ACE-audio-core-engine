@@ -973,24 +973,53 @@ def _check_envelope_matches_reference(addon_key, scene, engine):
                 worst = max(abs(a - b) for a, b in zip(seen[mode], expected))
                 _assert(worst < 1e-4, f"Envelope {mode} at {fps} fps is {worst:.2e} off its reference")
             scene.frame_set(1)
-        # Baked, a jump lands on the exact value: no cache, no stepping from the last state.
+        # Cached over the range in one pass, a jump lands on the exact value, not on a step from
+        # the last state: what a render reads, since a render simulates nothing itself.
         controllers = importlib.import_module(f"{addon_key}.nodes.geometry.controllers")
         render.fps, scene.frame_end = 24, 72
         found = controllers.controller_bakes(scene)
         mine = [entry for entry in found if entry[0] == obj]
         _assert(len(mine) == 3, f"The tree's three Envelope zones are not listed: {len(mine)}")
-        _assert(controllers.bake_controllers(scene) == len(found), "Not every controller zone was baked")
-        obj.use_simulation_cache = False
+        obj.use_simulation_cache = True
+        scene.frame_set(5)
+        _assert(controllers.fill_caches(scene) == len(controllers.controller_objects(scene)),
+                "The cache fill did not run for every object with controllers")
+        _assert(scene.frame_current == 5, f"The cache fill left the scene on frame {scene.frame_current}")
         scene.frame_set(40)
         attrs = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.attributes
         times = [frame / 24 for frame in range(1, 73)]
         expected = ref.run_envelope([1.0 if t > 0.5 else 0.0 for t in times], times, mode="Spring", **settings["Spring"])
         _assert(abs(float(attrs["env_Spring"].data[0].value) - expected[39]) < 1e-4,
-                f"A jump to a baked frame: {attrs['env_Spring'].data[0].value} vs {expected[39]}")
-        for entry_obj, modifier, bake in mine:
-            with bpy.context.temp_override(object=entry_obj, active_object=entry_obj):
-                bpy.ops.object.geometry_node_bake_delete_single(
-                    session_uid=entry_obj.session_uid, modifier_name=modifier.name, bake_id=bake.bake_id)
+                f"A jump to a cached frame: {attrs['env_Spring'].data[0].value} vs {expected[39]}")
+        # Nothing cached, a render of the range is exact too: a render simulates nothing itself,
+        # ACE steps the view layer to each rendered frame (handlers._step_simulations_to_render_frame).
+        scene.frame_set(1)
+        with bpy.context.temp_override(object=obj, active_object=obj, selected_objects=[obj]):
+            bpy.ops.object.simulation_nodes_cache_delete(selected=True)
+        rendered = {}
+
+        def _grab(sc, depsgraph=None):
+            if depsgraph is not None and depsgraph.mode == "RENDER":  # the render's own, not the view layer's
+                rendered[int(sc.frame_current)] = float(
+                    obj.evaluated_get(depsgraph).data.attributes["env_Spring"].data[0].value)
+
+        cam = bpy.data.objects.new("ACE_Smoke_Envelope_Camera", bpy.data.cameras.new("ACE_Smoke_Envelope_Camera"))
+        scene.collection.objects.link(cam)
+        saved_render = (scene.camera, render.engine, render.resolution_x, render.resolution_y, render.filepath)
+        scene.camera, render.engine = cam, "BLENDER_WORKBENCH"
+        render.resolution_x = render.resolution_y = 4
+        render.filepath = os.path.join(tempfile.gettempdir(), "ace_smoke_envelope_")
+        bpy.app.handlers.frame_change_post.append(_grab)
+        try:
+            bpy.ops.render.render(animation=True)
+        finally:
+            bpy.app.handlers.frame_change_post.remove(_grab)
+            scene.camera, render.engine, render.resolution_x, render.resolution_y, render.filepath = saved_render
+            bpy.data.objects.remove(cam, do_unlink=True)
+        _assert(sorted(rendered) == list(range(1, 73)), f"Frames rendered: {sorted(rendered)[:5]}...")
+        worst = max(abs(rendered[f] - expected[f - 1]) for f in rendered)
+        _assert(worst < 1e-4, f"An uncached render of the range is {worst:.2e} off the reference")
+        obj.use_simulation_cache = False
         scene.frame_set(1)
         _assert(not field_link.is_valid, "A field into an Envelope is not flagged invalid")
         engine.compiler.compile_scene_frontends(scene)
@@ -1749,6 +1778,15 @@ def _check_splitter_sliders(addon_key, scene):
         _assert(abs(split.inputs[1].default_value - 200.0) < 1e-3 and split.ace_split_freq_1 == 200.0, "Hz slider")
         put(1, 650.0)
 
+        # The sliders are on every node: another node's menu input is neither read nor written.
+        subdiv = tree.nodes.new("GeometryNodeSubdivisionSurface")
+        before = [getattr(s, "default_value", None) for s in subdiv.inputs if hasattr(s, "default_value")]
+        subdiv.ace_split_freq_1 = 500.0
+        _assert(subdiv.ace_split_freq_1 == 0.0 and subdiv.ace_split_freq_4 == 0.0, "Slider on a Blender node")
+        after = [getattr(s, "default_value", None) for s in subdiv.inputs if hasattr(s, "default_value")]
+        _assert(str(before) == str(after), f"Slider wrote a Blender node: {after}")
+        tree.nodes.remove(subdiv)
+
         put(3, 99999.0)
         put(1, -5.0)
         _assert(sockets() == [0, 650, 20000], f"Limits: {sockets()}")
@@ -2237,25 +2275,73 @@ def _check_bake_renders_without_ace(addon_key, engine, scene, src, tmp_dir):
         _assert(not bad, f"Without ACE, {kind} reads other values than the bake (frame: got, baked): {bad}")
     print(f"[ACE smoke] a baked .blend renders without ACE: Geometry Nodes and shader values match on {len(frames)} frames")
 
-    # Live and back: the store stays, the layout goes and comes back.
+    # A file source always reads its bake: a "live" switch left by an earlier version is ignored.
     proxy = bpy.data.objects.get(graph.proxy_name)
     baked_points = len(proxy.data.vertices)
     src["ace_bake_use"] = False
     engine.bake.layout()
-    adt = scene.animation_data
-    _assert(not graph.baked_attr_keys and len(proxy.data.vertices) == 1, "Switched to live, the proxy is still baked")
-    _assert(adt is None or adt.nla_tracks.get("ACE Bake") is None, "Switched to live, the scene is still animated by the bake")
-    _assert(engine.bake.store.read(str(graph.source_uid)) is not None, "Switching to live deleted the bake")
-    src["ace_bake_use"] = True
-    engine.bake.layout()
-    _assert(key in graph.baked_attr_keys and len(proxy.data.vertices) == baked_points, "Switched back, the bake is not laid out")
-    _assert(scene.animation_data.nla_tracks.get("ACE Bake") is not None, "Switched back, the scene curves are missing")
+    _assert(key in graph.baked_attr_keys and len(proxy.data.vertices) == baked_points,
+            "A file source switched to live by an old file does not read its bake")
+    _assert(scene.animation_data.nla_tracks.get("ACE Bake") is not None, "The scene curves are missing")
+    del src["ace_bake_use"]
+
+    # The Baking panel: Bake and Clear Bake, then the baked frames, nothing else.
+    selection = importlib.import_module(f"{addon_key}.ui.panel.selection")
+    ace = scene.audiocore
+    saved_index = ace.active_audio_source_index
+    ace.active_audio_source_index = list(ace.audio_sources).index(src)
+    engine.render_notes = ["a note from an earlier render"]  # not drawn: the console has them
+    drawn = _RecordingLayout()
+    try:
+        selection._draw_bake_controls(drawn, bpy.context)
+    finally:
+        ace.active_audio_source_index, engine.render_notes = saved_index, []
+    _assert(drawn.operators == [("audiocore.bake_active_source", "Bake"), ("audiocore.clear_source_bake", "Clear Bake")],
+            f"The Baking panel's buttons: {drawn.operators}")
+    _assert(drawn.labels == [f"Baked frames: {view.frame_start} - {view.frame_end}"], f"The Baking panel's text: {drawn.labels}")
+    _assert(drawn.boxes == 0, "The Baking panel draws a box")
 
     bpy.data.objects.remove(probe, do_unlink=True)
     bpy.data.meshes.remove(mesh)
     bpy.data.node_groups.remove(tree)
     bpy.data.materials.remove(material)
     engine.compiler.compile_scene_frontends(scene)
+
+
+class _RecordingLayout:
+    """A stand-in for a panel's layout that records what is drawn: labels, operators, boxes."""
+
+    def __init__(self, root=None):
+        self._root = root or self
+        if root is None:
+            self.labels, self.operators, self.boxes = [], [], 0
+        self.alert = self.enabled = self.active = True
+
+    def _child(self):
+        return _RecordingLayout(self._root)
+
+    def row(self, **_kw):
+        return self._child()
+
+    def column(self, **_kw):
+        return self._child()
+
+    def split(self, **_kw):
+        return self._child()
+
+    def box(self):
+        self._root.boxes += 1
+        return self._child()
+
+    def label(self, text="", **_kw):
+        self._root.labels.append(text)
+
+    def operator(self, idname, text="", **_kw):
+        self._root.operators.append((idname, text))
+        return types.SimpleNamespace()
+
+    def prop(self, *_args, **_kw):
+        pass
 
 
 def _wait_bake(engine, src, timeout_s=60.0):

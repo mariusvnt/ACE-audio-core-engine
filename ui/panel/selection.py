@@ -532,70 +532,59 @@ def _draw_selected_node_description(layout, context, description: str):
         column.label(text=line)
 
 
-def _draw_render_notes(layout, context):
-    """What the last render could not show exactly (core/engine/handlers.py, render_init)."""
-    engine = ACEAudioEngine.get_instance(context.scene)
-    notes = list(getattr(engine, "render_notes", []) or []) if engine is not None else []
-    if not notes:
-        return
-    box = layout.box()
-    box.label(text="Last render:", icon="RENDER_ANIMATION")
-    for note in notes:
-        row = box.row()
-        row.alert = True
-        row.label(text=note, icon="ERROR")
-
-
-def _draw_bake_state(layout, context, source):
-    """How much of the source is baked, and whether its bake is read or it runs live."""
+def _bake_view(context, source):
+    """The source's store (its bake, or a live input's take) and the outputs it misses; (None, [])."""
     engine = ACEAudioEngine.get_instance(context.scene)
     uid = str(getattr(source, "stable_id", "") or "")
     view = engine.bake.store.read(uid) if engine is not None and uid else None
     if view is None:
-        return
-    graph = engine.graphs.get(uid) if engine is not None else None
+        return None, []
+    graph = engine.graphs.get(uid)
     outputs = list(getattr(graph, "output_attr_keys", []) or []) if graph is not None else []
-    baked = sum(1 for key in outputs if key in view.series)
-    is_take = view.origin == "take"
-    use = bool(source.get("ace_bake_use", not is_take))
-    box = layout.box()
-    row = box.row()
-    what = "Take" if is_take else "Baked"
-    row.label(text=f"{what}: {baked} of {len(outputs)} outputs, frames {view.frame_start} -> {view.frame_end}",
-              icon="CHECKMARK" if outputs and baked == len(outputs) else "INFO")
-    if outputs and baked < len(outputs):
-        box.label(text="Outputs changed since the bake are computed live. Bake again to include them.", icon="ERROR")
-    row = box.row(align=True)
-    label = ("Using Take" if use else "Live (Use Take)") if is_take else ("Using Bake" if use else "Live")
-    row.operator("audiocore.toggle_source_bake", text=label, icon="CHECKBOX_HLT" if use else "CHECKBOX_DEHLT", depress=use)
-    row.operator("audiocore.clear_source_bake", text="Clear Bake", icon="TRASH")
+    return view, [key for key in outputs if key not in view.series]
+
+
+def _draw_baked_frames(layout, view, missing, what="Baked"):
+    layout.label(text=f"{what} frames: {view.frame_start} - {view.frame_end}", icon="CHECKMARK")
+    if missing:
+        row = layout.row()
+        row.alert = True
+        row.label(text="Outdated", icon="ERROR")  # outputs changed since the bake play live
+
+
+def _draw_take(layout, context, source):
+    """A live input's take: whether a render reads it, and the frames it covers."""
+    view, missing = _bake_view(context, source)
+    if view is None or view.origin != "take":
+        return
+    use = bool(source.get("ace_bake_use", False))
+    row = layout.row(align=True)
+    row.operator("audiocore.toggle_source_bake", text="Using Take" if use else "Live (Use Take)",
+                 icon="CHECKBOX_HLT" if use else "CHECKBOX_DEHLT", depress=use)
+    row.operator("audiocore.clear_source_bake", text="Clear Take", icon="TRASH")
+    _draw_baked_frames(layout, view, missing, what="Take")
 
 
 def _draw_bake_controls(layout, context):
     from ...utils import _get_active_source
 
-    _draw_render_notes(layout, context)
     _, active_source = _get_active_source(context)
     if not active_source:
         return
-    if getattr(active_source, "source_type", "") == 'LIVE':
-        _draw_bake_state(layout, context, active_source)  # its take, if one was recorded
-
-    row = layout.row()
-    row.enabled = getattr(active_source, "source_type", "") == 'FILE'
-    row.operator("audiocore.bake_active_source", icon="FILE_TICK", text="Bake Active Source")
-    if not row.enabled:
+    if getattr(active_source, "source_type", "") != 'FILE':
+        _draw_take(layout, context, active_source)  # a live input: its take, if one was recorded
         return
+
+    row = layout.row(align=True)
+    row.operator("audiocore.bake_active_source", icon="FILE_TICK", text="Bake")
+    row.operator("audiocore.clear_source_bake", icon="TRASH", text="Clear Bake")  # disabled with no bake
 
     try:
         status = str(active_source.get("ace_bake_status", "") or "")
     except Exception as exc:
         utils.note_swallowed("selection._draw_bake_controls", exc)
         status = ""
-    _draw_bake_state(layout, context, active_source)
-    if not status:
-        layout.label(text="Bake stream outputs over the scene frame range.", icon="INFO")
-        return
+    view, missing = _bake_view(context, active_source)
     if status in {"failed", "error"}:
         err = ""
         try:
@@ -606,10 +595,8 @@ def _draw_bake_controls(layout, context):
         warn = layout.row()
         warn.alert = True
         warn.label(text=f"Bake failed: {err or 'Unknown error'}", icon="ERROR")
-    elif status in {"ready", "done"}:
-        start = int(active_source.get("ace_bake_frame_start", 0))
-        end = int(active_source.get("ace_bake_frame_end", -1))
-        layout.label(text=f"Bake ready: frames {start} -> {end}", icon="CHECKMARK")
+    elif status != "baking" and view is not None:
+        _draw_baked_frames(layout, view, missing)
     elif status == "baking":
         progress = 0.0
         try:

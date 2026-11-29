@@ -85,6 +85,24 @@ class TestStreamModes(unittest.TestCase):
             task = stream.create_stream_task("n", "loudness", {"mode": mode}, 1024)
             self.assertEqual(float(task.process({0: silent})), 0.0, mode)
 
+    def test_transient_reads_zero_below_the_loudness_floor(self):
+        """The onset measure is relative: a noise floor must not read like music."""
+        rng = np.random.default_rng(1)
+
+        def readings(amp, frames=80, n=1600):
+            task = stream.TransientTask("n", {}, n)
+            out = []
+            for _ in range(frames):
+                x = (amp * rng.standard_normal(n)).astype(np.float32)
+                out.append(float(task.process({0: chunk_mod.AudioChunk(x, None, 48000, lineage=("src",))})))
+            return out, task
+
+        quiet, task = readings(1e-5)  # -100 dB
+        self.assertEqual(max(quiet), 0.0)
+        loud = (0.5 * rng.standard_normal(1600)).astype(np.float32)
+        attack = float(task.process({0: chunk_mod.AudioChunk(loud, None, 48000, lineage=("src",))}))
+        self.assertEqual(attack, 1.0, "the first sound after silence is an attack")
+
 
 if __name__ == "__main__":
     unittest.main()

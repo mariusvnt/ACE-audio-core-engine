@@ -102,7 +102,7 @@ class AttributeSinks:
 
         With *prune_existing*, attributes no output writes any more go.
         """
-        utils.assert_main_thread("ensure_attributes_exist")
+        utils.assert_main_thread("ensure_attributes_exist", job_thread_ok=True)
         mesh = getattr(proxy, "data", None)
         if not mesh:
             return
@@ -172,7 +172,7 @@ class AttributeSinks:
 
         Names in *pulses* are written every frame, even when unchanged (pulse outputs reset).
         """
-        utils.assert_main_thread("update_proxy_object")
+        utils.assert_main_thread("update_proxy_object", job_thread_ok=True)
         mesh = getattr(proxy, "data", None)
         if not mesh:
             return

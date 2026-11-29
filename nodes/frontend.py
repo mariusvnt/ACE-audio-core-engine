@@ -71,6 +71,8 @@ def _restore_group_inputs():
     """Timer: restore remembered values on nodes whose sockets match their rebuilt group."""
     import bpy  # type: ignore
 
+    if utils.interface_locked():
+        return 0.1  # a render or a bake owns the data meanwhile
     with utils.logged_errors("frontend._restore_group_inputs"):
         _restore_group_inputs.attempts += 1
         waiting = []

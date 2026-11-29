@@ -16,9 +16,48 @@ def set_debug_strict(enabled: bool) -> None:
     _DEBUG_STRICT = bool(enabled)
 
 
-def assert_main_thread(context: str = "") -> None:
-    """Assert that the current call is on the Blender main thread."""
+def is_main_thread() -> bool:
+    return threading.current_thread() is threading.main_thread()
+
+
+def interface_locked() -> bool:
+    """True while a Blender job holds the interface locked: a render with Lock Interface on, or a
+    Geometry Nodes bake. The job owns the data then; timers must not write to it."""
+    try:
+        import bpy  # type: ignore
+
+        wm = getattr(getattr(bpy, "context", None), "window_manager", None)
+        if wm is None:
+            managers = getattr(getattr(bpy, "data", None), "window_managers", None)
+            wm = managers[0] if managers else None
+        return bool(getattr(wm, "is_interface_locked", False))
+    except Exception as exc:
+        note_swallowed("utils.interface_locked", exc)
+        return False
+
+
+def on_locked_job_thread() -> bool:
+    """True on a thread Blender runs a job's handlers on while the interface is locked.
+
+    A render with Lock Interface on, and a bake started from its button, step their frames on a
+    thread of their own and call the frame handlers there: with the interface locked, the
+    handlers may write, which is what Lock Interface is for. ACE's own threads never may.
+    """
+    thread = threading.current_thread()
+    if thread is threading.main_thread() or not isinstance(thread, threading._DummyThread):
+        return False
+    return interface_locked()
+
+
+def assert_main_thread(context: str = "", job_thread_ok: bool = False) -> None:
+    """Assert that the current call is on the Blender main thread.
+
+    With *job_thread_ok*, a Blender job's thread with the interface locked passes too: the
+    frame writes run there during a render or a native bake (on_locked_job_thread).
+    """
     if threading.current_thread() is not threading.main_thread():
+        if job_thread_ok and on_locked_job_thread():
+            return
         caller = context or "unknown"
         msg = (
             f"assert_main_thread: bpy write attempted off main thread in '{caller}'. "

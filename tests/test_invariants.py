@@ -1,9 +1,11 @@
 """Architectural rules (ARCHITECTURE.md §1, §6, §7), checked by behaviour."""
 
+import _thread
 import os
 import subprocess
 import sys
 import textwrap
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -162,6 +164,50 @@ class TestEngineInvariants(unittest.TestCase):
             self.assertFalse(self.Engine._unsafe_for_handler_writes(locked))
         with mock.patch.object(self.bpy.app, "is_job_running", lambda _job: False):
             self.assertFalse(self.Engine._unsafe_for_handler_writes(unlocked))
+
+    def test_a_job_thread_writes_only_while_the_interface_is_locked(self):
+        # A render with Lock Interface on, and a bake started from its button, call the frame
+        # handlers on a thread of Blender's (a dummy thread to Python): they may write while the
+        # interface is locked. ACE's own threads never may, and the timers wait for the job.
+        utils = self.ae.utils
+        scene = types.SimpleNamespace(render=types.SimpleNamespace(use_lock_interface=True))
+
+        def run(fn, blender_thread):
+            out, done = {}, threading.Event()
+
+            def body():
+                try:
+                    out["value"] = fn()
+                except Exception as exc:
+                    out["error"] = exc
+                finally:
+                    done.set()
+
+            if blender_thread:
+                _thread.start_new_thread(body, ())
+            else:
+                threading.Thread(target=body, daemon=True).start()
+            self.assertTrue(done.wait(5.0))
+            return out
+
+        def frame_write():
+            utils.assert_main_thread("test", job_thread_ok=True)
+            return self.Engine._unsafe_for_handler_writes(scene)
+
+        def structural_write():
+            utils.assert_main_thread("test")
+
+        wm = self.bpy.context.window_manager
+        wm.is_interface_locked = True
+        self.assertEqual(run(frame_write, blender_thread=True), {"value": False})
+        self.assertIsInstance(run(structural_write, blender_thread=True).get("error"), RuntimeError)
+        self.assertIsInstance(run(frame_write, blender_thread=False).get("error"), RuntimeError)
+        self.assertFalse(utils.on_locked_job_thread())  # the main thread is not a job's
+        with mock.patch.object(self.Engine, "ensure_instance", side_effect=AssertionError("a timer wrote")):
+            self.assertEqual(self.handlers_mod.auto_compile_timer(), 0.25)
+        wm.is_interface_locked = False
+        self.assertIsInstance(run(frame_write, blender_thread=True).get("error"), RuntimeError)
+        self.assertTrue(run(lambda: self.Engine._unsafe_for_handler_writes(scene), blender_thread=True)["value"])
 
 
 @unittest.skipIf(np is None, "numpy unavailable in this environment")

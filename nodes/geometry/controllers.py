@@ -256,26 +256,31 @@ def controller_bakes(scene):
     return found
 
 
-def bake_controllers(scene) -> int:
-    """Bake every controller's Simulation Zone in *scene*, over its frame range; how many were baked.
+def controller_objects(scene) -> list:
+    """The scene's objects that run a controller's Simulation Zone, by name."""
+    return sorted({obj for obj, _modifier, _bake in controller_bakes(scene)}, key=lambda obj: obj.name)
 
-    A render reads the viewport's simulation, so a controller renders exactly only on frames
-    that are cached or baked. Each zone is baked on its own: the user's other simulations are left
-    as they are.
+
+# A render reads the viewport's simulation cache and simulates nothing itself (probed on 5.2): a
+# controller renders exactly on the frames playback has cached, as any simulation does. ACE
+# neither bakes nor caches them: a bake would be a pass per zone, each evaluating the whole view
+# layer on every frame.
+
+
+def fill_caches(scene) -> int:
+    """Step the frame range in order, as playback does, so every simulation's cache covers it.
+
+    For a script or background mode. The current frame is restored. Returns how many objects run
+    controllers (0: nothing to do).
     """
-    import bpy  # type: ignore
-
-    from ... import utils
-
-    baked = 0
-    for obj, modifier, bake in controller_bakes(scene):
-        with utils.logged_errors("controllers.bake_controllers"):
-            with bpy.context.temp_override(scene=scene, object=obj, active_object=obj):
-                bpy.ops.object.geometry_node_bake_single(
-                    session_uid=obj.session_uid, modifier_name=modifier.name, bake_id=bake.bake_id,
-                )
-            baked += 1
-    return baked
+    objects = controller_objects(scene)
+    if not objects:
+        return 0
+    frame = int(scene.frame_current)
+    for f in range(int(scene.frame_start), int(scene.frame_end) + 1):
+        scene.frame_set(f)
+    scene.frame_set(frame)
+    return len(objects)
 
 
 def prepare_interface(ng, node_def: dict) -> None:

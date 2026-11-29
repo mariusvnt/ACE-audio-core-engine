@@ -312,6 +312,9 @@ class ACEAudioEngine:
 
     @staticmethod
     def _unsafe_for_handler_writes(scene) -> bool:
+        if not utils.is_main_thread():
+            # A handler called on a job's thread writes only while the job locks the interface.
+            return not utils.on_locked_job_thread()
         is_rendering = ACEAudioEngine._is_rendering_job()
         if not is_rendering:
             return False

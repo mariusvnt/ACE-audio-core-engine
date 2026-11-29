@@ -947,7 +947,7 @@ def _ui_click_timer():
     with utils.logged_errors("sync._ui_click_timer"):
         context = bpy.context
         scene = getattr(context, "scene", None)
-        if scene is None or _ui_is_blocked(context):
+        if scene is None or utils.interface_locked() or _ui_is_blocked(context):
             return _UI_SYNC_TIMER_INTERVAL_IDLE
         tree = _find_active_node_tree(context, editor_context_only=True)
         _, active_source = utils._get_active_source(context)
@@ -967,7 +967,8 @@ def _ui_sync_timer():
         scene = getattr(context, "scene", None) if context else None
         if not scene:
             return _UI_SYNC_TIMER_INTERVAL_IDLE
-        if _ui_is_blocked(context):
+        if utils.interface_locked() or _ui_is_blocked(context):
+            # A render or a bake owns the data while it locks the interface.
             return _UI_SYNC_TIMER_INTERVAL_IDLE
 
         tree = _find_active_node_tree(context, editor_context_only=True)

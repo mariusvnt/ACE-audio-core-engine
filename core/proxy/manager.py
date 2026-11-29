@@ -165,7 +165,7 @@ class ACEProxyManager(AttributeSinks, ScenePropertySinks):
 
     def ensure_sink_layout(self, graph, active_keys: Set[str] | None = None):
         """Ensure all concrete sink targets for *graph* exist."""
-        utils.assert_main_thread("ensure_sink_layout")
+        utils.assert_main_thread("ensure_sink_layout", job_thread_ok=True)
         required_by_object: Dict[str, Dict[str, str]] = {}
         scene_bindings: Dict[str, list[Any]] = {}
         bindings_by_attr = getattr(graph, "sink_bindings_by_attr", {}) or {}
@@ -193,7 +193,7 @@ class ACEProxyManager(AttributeSinks, ScenePropertySinks):
 
     def commit_results(self, graph, results: Dict[str, Any], active_keys: Set[str] | None = None):
         """Fan out compiled graph results into concrete sink targets."""
-        utils.assert_main_thread("commit_results")
+        utils.assert_main_thread("commit_results", job_thread_ok=True)
         keys = set(results.keys()) if active_keys is None else set(active_keys)
         proxy_results: Dict[str, Dict[str, Any]] = {}
         proxy_pulses: Dict[str, Set[str]] = {}

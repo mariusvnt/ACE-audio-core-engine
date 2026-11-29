@@ -18,8 +18,8 @@ curve.
   points, in the action ``ACE_Bake`` on its own NLA track of the scene, so the scene's own action
   stays untouched. View Layer Attribute nodes read them as before.
 
-A source switched to live (``source["ace_bake_use"] = False``) keeps its store but is laid out as
-not baked. A store whose file changed (and still exists) is stale and is removed. A store whose
+A file source always reads its store. A live input reads its take only when told to
+(``source["ace_bake_use"]``); otherwise it plays live and its take is kept. A store whose file changed (and still exists) is stale and is removed. A store whose
 file is missing is kept: the bake is all there is (a render farm without the audio).
 """
 
@@ -325,14 +325,14 @@ def _layout_scene(scene, entries) -> None:
 
 
 def uses_bake(source, view: Optional[BakeView]) -> bool:
-    """True when *source* reads its store: a file source unless switched to live, a live input
-    only when told to use its take (it plays live otherwise)."""
+    """True when *source* reads its store: a file source always, a live input only when told to use
+    its take (it plays live otherwise)."""
     if view is None:
         return False
     source_type = str(getattr(source, "source_type", "") or "").upper()
     getter = getattr(source, "get", None)
     if source_type == "FILE":
-        return bool(getter("ace_bake_use", True)) if callable(getter) else True
+        return True
     if source_type == "LIVE":
         return view.origin == "take" and (bool(getter("ace_bake_use", False)) if callable(getter) else False)
     return False

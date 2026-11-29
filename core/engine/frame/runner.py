@@ -51,7 +51,7 @@ class FrameRunner(BlockSizing, GraphEvaluation):
 
     def execute_next_frame(self, scene, force: bool = False):
         """Evaluate all graphs for the current scene frame and write results to their sinks."""
-        utils.assert_main_thread("execute_next_frame")
+        utils.assert_main_thread("execute_next_frame", job_thread_ok=True)
         clock = self._start_frame(scene, force)
         if clock is None:
             return
@@ -89,8 +89,10 @@ class FrameRunner(BlockSizing, GraphEvaluation):
             )
             return
         # Flush async bake progress and completions. A bake runs on its own copy of the
-        # tasks, so playback goes on meanwhile.
-        self.engine.bake.flush_bake_results()
+        # tasks, so playback goes on meanwhile. A finished bake lays its store out and bakes
+        # the controllers: main thread only, never on a job's.
+        if utils.is_main_thread():
+            self.engine.bake.flush_bake_results()
         scene_frame = getattr(scene, "frame_current", None)
         if scene_frame is None:
             scene_frame = self.engine.current_frame + 1
@@ -148,6 +150,10 @@ class FrameRunner(BlockSizing, GraphEvaluation):
         with utils.logged_errors("runner.FrameRunner._sync_runtime_inputs#driven"):
             from ....nodes.split_freqs import refresh_driven_splits
             refresh_driven_splits(self.engine.graphs.values(), scene)
+        if not utils.is_main_thread():
+            # A job's thread (a render, a native bake) writes values only: the probes write the
+            # sources, and a compile builds proxies and node groups, so they wait for the main thread.
+            return False
 
         # Flush background probe results before the compile so native_sample_rate
         # is populated for any sources whose probe thread has just completed.

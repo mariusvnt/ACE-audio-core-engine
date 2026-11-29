@@ -636,6 +636,9 @@ class ACE_OT_bake_active_source(bpy.types.Operator):
     def modal(self, context, event):
         if event.type != 'TIMER':
             return {'PASS_THROUGH'}
+        if utils.interface_locked():
+            # A render or a bake owns the data: the finished bake is laid out after it.
+            return {'PASS_THROUGH'}
 
         engine = ACEAudioEngine.ensure_instance(context.scene)
         with utils.logged_errors("n_panel_operators.ACE_OT_bake_active_source.modal"):
@@ -740,19 +743,20 @@ class ACE_OT_clear_source_bake(bpy.types.Operator):
 
 
 class ACE_OT_toggle_source_bake(bpy.types.Operator):
-    """Read the active source's bake, or compute its outputs live while keeping the bake."""
+    """Render the active live input from its take, or play it live while keeping the take."""
     bl_idname = "audiocore.toggle_source_bake"
-    bl_label = "Use Bake"
+    bl_label = "Use Take"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def poll(cls, context):
-        return _active_baked_source(context) is not None
+        # A file source always reads its bake: only a live input's take is switched.
+        source = _active_baked_source(context)
+        return source is not None and getattr(source, "source_type", "") == 'LIVE'
 
     def execute(self, context):
         source = _active_baked_source(context)
-        default = getattr(source, "source_type", "") == 'FILE'  # a live input plays live until told otherwise
-        source["ace_bake_use"] = not bool(source.get("ace_bake_use", default))
+        source["ace_bake_use"] = not bool(source.get("ace_bake_use", False))
         engine = ACEAudioEngine.ensure_instance(context.scene)
         engine.bake.layout()
         return {'FINISHED'}

@@ -48,7 +48,9 @@ first Downbeat (§8, Tempo).
 Every measurement is on 0..1, so outputs can be swapped and a Gate's
 Threshold is always set on the same range: Loudness linear in dB from -70 dB,
 Pitch (20 to 5000 Hz) and Brightness (20 Hz to 20 kHz) on a log scale, Width,
-Transient. Stereo's Balance keeps -1 (left) to 1 (right).
+Transient. Stereo's Balance keeps -1 (left) to 1 (right). Transient is relative
+to the recent attacks, so it reads 0 below Loudness's -70 dB floor: a noise
+floor would otherwise read like music.
 
 The engine keeps three notions apart:
 
@@ -123,8 +125,9 @@ FUTURE.md §3.
    jump, a script's `frame_set`, a native bake stepping its frames, a render)
    is computed locally, here and now. The IR holds no sink names, so renaming
    a sink sends workers nothing.
-3. **Stage C, commit (main thread).** Values are written, when they change,
-   to proxy mesh attributes or to scene custom properties.
+3. **Stage C, commit (main thread, or a job's: see Jobs in §3 Time).** Values
+   are written, when they change, to proxy mesh attributes or to scene custom
+   properties.
 
 **Sinks.**
 
@@ -181,7 +184,15 @@ source gets it:
   `frame_change_post` all ask for it), with local DSP only (worker values may
   be 50 ms old), and gets its values even on a compile frame. `render_init`
   lists what will not render exactly (a file source not baked, a live input
-  without a take); the Baking panel shows it. Handlers cannot stop a render.
+  without a take); the console shows it. Handlers cannot stop a render.
+- **Jobs.** An F12 render, and a bake started from its button, run as jobs:
+  Blender steps the frames on a thread of its own and calls the frame handlers
+  there. While the job locks the interface (Lock Interface for a render; a
+  Geometry Nodes bake always locks it), the handlers compute and write the
+  frame's values on that thread (`utils.on_locked_job_thread`): compiles,
+  probes and finished bakes wait for the main thread, and so do ACE's timers,
+  which would otherwise write to the data the job evaluates.
+  A render with the interface unlocked gets no ACE writes.
 - **Seeks.** Stateless measurements are exact after a jump (their block and
   its history are read from the file). A stateful task declares how many
   frames it needs to forget the past (`settle_frames`): Loudness in LUFS and
@@ -197,9 +208,14 @@ source gets it:
   lasts the Scene Time that passed since the last one, kept in the zone's
   "Time" state, because the zone's Delta Time is one frame long even then.
   Without the cache, a jump back starts again from the first frame. A render
-  reads the viewport's simulation: frames past the cache render frozen, so an
-  exact render needs the controllers cached over the range or baked (§8,
-  Bake); `render_init` notes the objects that have controllers.
+  simulates nothing itself: it reads the simulation the view layer's
+  depsgraph (the viewport's) computed for the frame. With the interface
+  unlocked, the viewport follows the render's frames; locked, or in
+  background mode, `render_pre` steps the view layer to each rendered frame
+  after writing ACE's values (`handlers._step_simulations_to_render_frame`).
+  Either way a range rendered from its first frame is exact, cached or not;
+  a frame rendered on its own is exact only if cached. `render_init` notes
+  the objects that have controllers.
 - **Live sessions** (`core/live.py`) are Blender's own playback in *Play Every
   Frame* mode (`sync_mode = 'NONE'`): frames are consecutive, and a scene that
   can't keep up plays late instead of dropping frames. `frame_end` is raised to
@@ -290,7 +306,8 @@ Nothing ACE needs to tell nodes apart is stored on them.
 ### 6.1 Rules
 
 - Workers never import `bpy`. `bpy` (data, context, trees, handlers) is used
-  on the main thread only.
+  on the main thread only, or on a job's thread while the job locks the
+  interface (§3, Jobs).
 - Only measurements are offloaded, and only stateless ones (`"stateful"` in
   `ACE_NODES`: Loudness in LUFS and Peak modes, Transient, stay on the main
   thread). Each worker keeps its own copy of a task, so a stateful task
@@ -507,15 +524,21 @@ covered by local DSP.
     to sample points, in the action `ACE_Bake` on its own NLA track of the
     scene. No Python runs to read any of it: a baked .blend renders with ACE
     disabled.
-  - **Live and baked:** `source["ace_bake_use"]` off lays a source out live
-    and keeps its store. A live input reads its take only with it on.
-  - **Controllers:** once the sources are baked, the Simulation Zone of every
-    controller the scene's objects run (the shader controllers' copy
-    included) is baked with `geometry_node_bake_single`, one zone at a time,
-    so the user's other simulations are left alone
-    (`controllers.bake_controllers`). The modifier's bakes list each zone, nested
-    groups included; a zone is a controller's when its Simulation Output is in
-    a controller's group.
+  - **Baked and live:** a file source always reads its bake; Clear Bake
+    removes it. A live input reads its take only with `source["ace_bake_use"]`
+    on (Use Take), and plays live otherwise, keeping the take. The Baking
+    panel shows Bake and Clear Bake, the baked frames, and "Outdated" when
+    outputs changed since the bake (they play live).
+  - **Controllers** are neither baked nor cached by ACE: they are simulations
+    like any other, and render from the view layer's simulation (§3, Time;
+    probed on 5.2: a render with nothing stepping the view layer holds the
+    first frame's state on every frame). ACE's Bake used to bake each zone in
+    turn, a pass per zone that evaluated the whole view layer on every frame:
+    27 min, the window frozen, for 6 zones over 3000 frames. Python can't read
+    a cache's state, so the render notes always name the objects with
+    controllers; `controllers.fill_caches` steps the range for scripts. The
+    modifier's bakes list each zone, nested groups included; a zone is a
+    controller's when its Simulation Output is in a controller's group.
   - **Downstream Bake nodes.** ACE bakes nothing for a Bake node or a
     simulation zone downstream of ACE nodes. Python can't tell whether a
     native bake holds data, so holding ACE's bake for one would mean
@@ -623,8 +646,8 @@ and nothing when its branch has an open pull request, which already tests it.
   stateful nodes settle after each jump, so they are close, not exact. A baked
   source, or a live session, is exact. Controllers time their steps with
   Scene Time, so a skipped frame costs them only the input of that frame.
-- A controller renders exactly only on frames its simulation has cached or
-  baked; Bake bakes them.
+- A controller renders exactly over a range rendered from its first frame,
+  cached or not; a single frame renders exactly only if playback cached it.
 - Controllers in shaders: only those directly in a material's, the World's
   or a light's tree (not inside shader groups) are computed, and their chains
   may hold only ACE outputs and nodes Geometry Nodes also has. They need ACE

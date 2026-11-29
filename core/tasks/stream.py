@@ -22,21 +22,28 @@ def _loudness_db_to_unit(db_value: float) -> float:
     return float((db - LOUDNESS_FLOOR_DB) / (0.0 - LOUDNESS_FLOOR_DB))
 
 
+def _chunk_rms(chunk: AudioChunk) -> float:
+    """RMS of the chunk: in the time domain without a band, in the spectrum inside one."""
+    if not hasattr(chunk, "mono") or chunk.mono.size == 0:
+        return 0.0
+    analysis_mono, _ = _analysis_signals_normalized(chunk)
+    if analysis_mono.size == 0:
+        return 0.0
+    if getattr(chunk, "band_indices", None) is None and getattr(chunk, "band_hz_bounds", None) is None:
+        return _safe_rms(analysis_mono)
+    return chunk.get_feature("rms", lambda: _band_rms(chunk))
+
+
+# The RMS at Loudness's floor: quieter is silence.
+_SILENCE_RMS = 10.0 ** (LOUDNESS_FLOOR_DB / 20.0)
+
+
 class RMSTask(ACEAudioTask):
     """Compute Root-Mean-Square energy of the audio chunk."""
 
     def process(self, inputs):
         chunk = _ensure_audio_chunk(inputs.get(0), self.block_size)
-        if not hasattr(chunk, "mono") or chunk.mono.size == 0:
-            return 0.0
-        analysis_mono, _ = _analysis_signals_normalized(chunk)
-        if analysis_mono.size == 0:
-            return 0.0
-
-        # Unmasked streams: pure time-domain RMS. A band is measured in the spectrum.
-        if getattr(chunk, "band_indices", None) is None and getattr(chunk, "band_hz_bounds", None) is None:
-            return _safe_rms(analysis_mono)
-        return chunk.get_feature("rms", lambda: _band_rms(chunk))
+        return _chunk_rms(chunk)
 
 
 class RMSLoudnessTask(RMSTask):
@@ -419,6 +426,12 @@ class TransientTask(ACEAudioTask):
         flux = float(np.sum(np.maximum(curr - prev, 0.0), dtype=np.float64))
         self._prev_mag = mag.copy()
         self._prev_sr = int(sr)
+
+        if _chunk_rms(chunk) < _SILENCE_RMS:
+            # The onset measure is relative, so a noise floor would read like music: below
+            # Loudness's floor it is silence. The quiet frame stays the baseline of the next.
+            self._flux_env = 0.0
+            return 0.0
 
         self._flux_env = (0.92 * float(self._flux_env)) + (0.08 * flux)
         env = max(float(self._flux_env), 1e-6)

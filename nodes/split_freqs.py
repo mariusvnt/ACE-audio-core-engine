@@ -12,6 +12,9 @@ MAX_HZ = 20000.0
 
 
 def _split_freq_sockets(node) -> list:
+    """A splitter's split-frequency sockets; none on any other node (the sliders are on every node)."""
+    if node_kind(node) != SPLITTER_KIND:
+        return []
     return list(node.inputs)[1:]
 
 
@@ -111,9 +114,12 @@ def sort_split_freqs(node) -> None:
             sock.default_value = value
 
 
-def sort_all_split_freqs() -> None:
+def sort_all_split_freqs() -> float | None:
     """Order the split frequencies of every splitter in the open file. Not for use during a drag."""
     from .identity import is_ace_group
+
+    if utils.interface_locked():
+        return 0.25  # a timer: a render or a bake owns the data meanwhile
 
     trees = [ng for ng in bpy.data.node_groups if ng.library is None and not is_ace_group(ng)]
     trees += [m.node_tree for m in bpy.data.materials if m.library is None and m.node_tree is not None]

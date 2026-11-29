@@ -23,8 +23,6 @@ class BakeManager:
         self.store = BakeStore()
         self._bake_jobs: Dict[str, Dict[str, Any]] = {}
         self._bake_result_queue: "queue.Queue[tuple]" = queue.Queue()
-        # How many controller Simulation Zones the last bake baked after its sources.
-        self.controllers_baked: int = 0
 
     # -- reading ------------------------------------------------------------
 
@@ -145,14 +143,8 @@ class BakeManager:
             frame_end=frame_end,
             samples=max(frame_end - frame_start + 1, 0),
         )
-        if not self._bake_jobs:
-            # The controllers read the values just baked: their Simulation Zones bake after them.
-            scene = bpy.data.scenes.get(str(job.get("scene_name", "") or "")) or getattr(bpy.context, "scene", None)
-            if scene is not None:
-                with utils.logged_errors("bake.BakeManager._finalise#controllers"):
-                    from ...nodes.geometry.controllers import bake_controllers
-
-                    self.controllers_baked = bake_controllers(scene)
+        # The controllers are not baked: a render reads their simulation cache, as for any
+        # simulation (nodes/geometry/controllers.py).
 
     def flush_bake_results(self) -> None:
         """Drain completed async bake events and write results on the main thread."""

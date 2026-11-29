@@ -50,6 +50,8 @@ def _build_groups_after_enable():
     the startup file's load_post; enabled or updated later, it would have none until a file
     loads, and Blender's search and Add > Group would offer no ACE node.
     """
+    if utils.interface_locked():
+        return 0.25  # a job owns the data
     _refresh_loaded_node_groups()
     return None
 
@@ -82,6 +84,8 @@ def frame_change_handler(scene):
             min_interval=5.0,
         )
         return
+    if not engine.graphs and not utils.is_main_thread():
+        return  # a job's thread writes values only: the compile waits for the main thread
     if not engine.graphs:
         now = time.time()
         if now < getattr(engine, "_bootstrap_retry_at", 0.0):
@@ -113,6 +117,8 @@ def frame_change_post_handler(scene, depsgraph=None):
     engine = ACEAudioEngine.get_instance(scene)
     if engine is not None and engine._undo_recovery_active():
         return
+    if ACEAudioEngine._unsafe_for_handler_writes(scene):
+        return  # a render's thread with the interface unlocked: the read-back writes the scene
     with utils.logged_errors("handlers.frame_change_post_handler#mirror"):
         # The depsgraph Blender passes: a render's own one during a render (nodes/shader/mirror.py).
         from ...nodes.shader.mirror import read_back
@@ -147,7 +153,7 @@ def _render_notes(engine, scene) -> list:
         if objects:
             notes.append(
                 f"Controllers on {', '.join(objects[:3])}{' and more' if len(objects) > 3 else ''} render exactly "
-                "only on frames cached or baked: Bake bakes them, after the sources."
+                "over a range rendered from its first frame, or on frames playback has cached."
             )
     return notes
 
@@ -175,7 +181,7 @@ def render_init_handler(scene):
     with utils.logged_errors("handlers.render_init_handler"):
         engine.render_notes = _render_notes(engine, scene)
     for note in engine.render_notes:
-        utils.log(f"Render: {note}", "WARNING")
+        utils.log(f"Render: {note}", "WARNING", debug_active=True)  # always: no panel shows them
 
 
 @persistent
@@ -206,7 +212,7 @@ def render_pre_handler(scene):
         )
         engine.diagnostics._mark_render_start(scene)
         return
-    if not engine.graphs:
+    if not engine.graphs and utils.is_main_thread():
         try:
             if engine.frontends.discover_scene_frontends(scene):
                 engine.compiler.compile_scene_frontends(scene)
@@ -216,7 +222,40 @@ def render_pre_handler(scene):
         engine.frame.execute_next_frame(scene, force=True)
     except Exception as e:
         utils.log_throttled("render_pre_execute", f"Render pre execute failed: {e}", "ERROR", min_interval=1.5)
+    with utils.logged_errors("handlers.render_pre_handler#simulations"):
+        _step_simulations_to_render_frame(scene)
     engine.diagnostics._mark_render_start(scene)
+
+
+def _scene_has_simulations(scene) -> bool:
+    """True when an object of *scene* runs a Simulation Zone (a controller's or the user's)."""
+    for obj in getattr(scene, "objects", []) or []:
+        for modifier in getattr(obj, "modifiers", []) or []:
+            if getattr(modifier, "type", "") != "NODES":
+                continue
+            for bake in getattr(modifier, "bakes", []) or []:
+                if getattr(getattr(bake, "node", None), "bl_idname", "") == "GeometryNodeSimulationOutput":
+                    return True
+    return False
+
+
+def _step_simulations_to_render_frame(scene) -> None:
+    """Evaluate the view layer's depsgraph at the frame being rendered, after ACE wrote its values.
+
+    A render simulates nothing: it reads the simulation cache, which only the view layer's
+    depsgraph (the viewport's) fills, frame by frame. With the interface unlocked, the viewport
+    follows the render's frames itself; locked, or in background mode, nothing does, and an
+    uncached simulation would render frozen. Stepping it here gets every simulation, the
+    controllers included, exact over a range rendered from its first frame, cached or not
+    (probed on 5.2). It runs where writes are safe only: the main thread, or the render's thread
+    while the interface is locked, as a Geometry Nodes bake job evaluates that depsgraph.
+    """
+    context = bpy.context
+    if getattr(context, "scene", None) is not scene or not _scene_has_simulations(scene):
+        return
+    view_layer = getattr(context, "view_layer", None)
+    if view_layer is not None:
+        view_layer.update()  # the depsgraph sees the frame changed: no time tag, no notifier
 
 
 @persistent
@@ -258,6 +297,8 @@ def _id_type_name(id_block) -> str:
 @persistent
 def depsgraph_update_handler(scene, depsgraph):
     """bpy.app.handlers.depsgraph_update_post: react to node-tree edits in real time."""
+    if not utils.is_main_thread():
+        return  # edits are made on the main thread; a job's evaluation is not one
     engine = ACEAudioEngine.get_instance(scene)
     ace = getattr(scene, "audiocore", None)
 
@@ -363,6 +404,8 @@ def depsgraph_update_handler(scene, depsgraph):
 def auto_compile_timer():
     """bpy.app.timers callback (0.25 s): compile dirty trees."""
     with utils.logged_errors("handlers.auto_compile_timer"):
+        if utils.interface_locked():
+            return 0.25  # a render or a bake owns the data: a timer must not write to it
         scene = getattr(getattr(bpy, "context", None), "scene", None)
         if scene is None:
             return 0.25
@@ -382,6 +425,8 @@ def auto_compile_timer():
 def _shm_drain_timer():
     """Periodic SHM drain called by bpy.app.timers every 2 seconds."""
     try:
+        if utils.interface_locked():
+            return 2.0
         scene = getattr(getattr(bpy, "context", None), "scene", None)
         engine = ACEAudioEngine.get_instance(scene) if scene is not None else None
         if engine is not None and engine.parallel.future_meta:
