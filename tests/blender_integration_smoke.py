@@ -390,6 +390,69 @@ def _check_band_preview_plays_its_band(addon_key, scene, engine, src):
     print(f"[ACE smoke] band preview: band {bounds}, {below:.2%} of its energy below 700 Hz")
 
 
+def _check_relink_while_playing_recompiles(addon_key, scene, engine, src):
+    """A preview moved to another band while the timeline plays follows it.
+
+    Blender evaluates an edit made during playback with the next frame and runs no
+    depsgraph_update_post for it: the frame change reports it.
+    """
+    import time
+
+    handlers = importlib.import_module(f"{addon_key}.core.engine.handlers")
+    tmp_dir = tempfile.mkdtemp(prefix="ace_smoke_relink_")
+    wav_path = os.path.join(tmp_dir, "two_tones.wav")
+    _write_two_tone_wav(wav_path)
+    saved = (src.source_type, src.filepath, scene.frame_start, scene.frame_end)
+    engine.bake.store.clear(str(src.stable_id))
+    src.source_type = "FILE"
+    src.filepath = wav_path
+    scene.frame_start, scene.frame_end = 1, 72
+    obj, tree = _new_gn_tree(scene, "ACE_Smoke_Relink")
+    updates = []
+
+    def on_update(_scene, _depsgraph):
+        updates.append(1)
+
+    try:
+        source = _add_ace_node(addon_key, tree, "input", "src", "Source")
+        split = _add_ace_node(addon_key, tree, "audio", "frequency_splitter", "Splitter")
+        preview = _add_ace_node(addon_key, tree, "output", "preview_sink", "Preview")
+        tree.links.new(source.outputs["Audio"], split.inputs[0])
+        tree.links.new(split.outputs[0], preview.inputs[0])
+        engine.compiler.compile_scene_frontends(scene)
+        _settle_compiles(addon_key, engine, scene)
+
+        def band():
+            graph = engine.graphs[str(src.stable_id)]
+            ids = list(graph.manual_preview_task_ids)
+            _assert(len(ids) == 1, f"Previews: {ids}")
+            return int(graph.tasks[ids[0]].inputs[0].socket_index)
+
+        _assert(band() == 0, f"The preview reads band {band()}, not the low one")
+        bpy.app.handlers.depsgraph_update_post.append(on_update)
+        engine._is_animation_playing = lambda: True
+        engine._is_timeline_moving = lambda: True
+        tree.links.new(split.outputs[1], preview.inputs[0])
+        frame = 10
+        deadline = time.monotonic() + 5.0
+        while band() != 1 and time.monotonic() < deadline:
+            frame += 1
+            scene.frame_set(frame)  # what playback does: no view layer update in between
+            handlers.auto_compile_timer()
+            time.sleep(1.0 / 24.0)
+        _assert(band() == 1, "The preview moved to the high band while playing still reads the low one")
+        _assert(not updates, "depsgraph_update_post ran: this check no longer tells the playback path apart")
+    finally:
+        if on_update in bpy.app.handlers.depsgraph_update_post:
+            bpy.app.handlers.depsgraph_update_post.remove(on_update)
+        for name in ("_is_animation_playing", "_is_timeline_moving"):
+            engine.__dict__.pop(name, None)
+        bpy.data.objects.remove(obj, do_unlink=True)
+        bpy.data.node_groups.remove(tree)
+        src.source_type, src.filepath, scene.frame_start, scene.frame_end = saved
+    print("[ACE smoke] relink while playing: the preview follows the band")
+
+
 def _check_source_strip(addon_key, scene, engine, src):
     """Add to Sequencer: a tagged strip at the first frame that Blender plays and renders, kept in step."""
     import time
@@ -3089,6 +3152,7 @@ def main():
     _check_running_total_and_gate_match_reference(addon_key, scene)
     _check_shader_controllers(addon_key, scene, engine, src)
     _check_band_preview_plays_its_band(addon_key, scene, engine, src)
+    _check_relink_while_playing_recompiles(addon_key, scene, engine, src)
     blender_editor_checks.run_all(addon_key, scene, engine, src)
     _check_source_strip(addon_key, scene, engine, src)  # adds and removes a source: src is stale after it
     _check_compile_writes_nothing(addon_key, scene, engine)

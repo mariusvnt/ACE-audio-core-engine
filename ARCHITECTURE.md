@@ -372,7 +372,10 @@ covered by local DSP.
   source needs no writes at all (§8, Bake).
 - **Auto-compile.** A depsgraph update of a node tree, or of the material,
   light or World holding one, marks that tree dirty; object updates mark
-  nothing. A 0.25 s poll compares which trees each object uses (modifiers,
+  nothing. While the timeline plays, Blender evaluates an edit with the next
+  frame and sends no depsgraph update for it (probed on 5.2), so
+  `frame_change_post` reads the same updates from the frame's depsgraph. A
+  0.25 s poll compares which trees each object uses (modifiers,
   material slots, modifier input values) and catches the rest. Writing a
   node's custom property sends no update, so operators that set one (the mode
   menu) ask for the recompile themselves. A rebuild runs after a quiet

@@ -126,6 +126,9 @@ def frame_change_post_handler(scene, depsgraph=None):
         read_back(scene, depsgraph)
     is_rendering = ACEAudioEngine._is_rendering_job() or bool(getattr(engine, "render_active", False))
     if not is_rendering:
+        if engine is not None and depsgraph is not None and utils.is_main_thread() and getattr(scene, "audiocore", None):
+            with utils.logged_errors("handlers.frame_change_post_handler#edits"):
+                _note_scene_edits(engine, scene, depsgraph)  # an edit made while the timeline plays
         return
     frame_change_handler(scene)
 
@@ -311,6 +314,69 @@ def _id_type_name(id_block) -> str:
     return str(identifier or getattr(id_block, "bl_idname", "") or "")
 
 
+def _note_scene_edits(engine, scene, depsgraph) -> None:
+    """Mark the node trees *depsgraph* reports as changed, and recompile when the source strips change.
+
+    Edits made while the timeline plays come with the frame change: Blender then evaluates them
+    for the new frame and runs no depsgraph_update_post (probed on 5.2), so frame_change_post
+    calls this too.
+    """
+    # Only the trees that changed are marked: a node-tree update, or a material's, a World's or
+    # a light's (their embedded tree). Object updates mark nothing. Which trees an object uses
+    # (its modifiers, their values, its material slots) is owner membership, compared on every
+    # compile poll; and every proxy write re-evaluates the objects that read it, so their
+    # updates are mostly ACE's own.
+    seen_targets: set[int] = set()
+    placed_trees: set[int] = set()
+    for update in getattr(depsgraph, "updates", []):
+        _id = _original_id(update)
+        bl_idname = _id_type_name(_id)
+        if bl_idname in {"GeometryNodeTree", "ShaderNodeTree"}:
+            tree = _id
+        elif bl_idname in _EMBEDDED_TREE_OWNERS or bl_idname.endswith("Light"):
+            tree = getattr(_id, "node_tree", None) if _id is not None else None
+        else:
+            continue
+        if tree is None:
+            continue
+        try:
+            key = int(tree.as_pointer())
+        except Exception as exc:
+            utils.note_swallowed("handlers._note_scene_edits#pointer", exc)
+            key = id(tree)
+        if key in placed_trees:
+            continue
+        placed_trees.add(key)
+        if not getattr(engine, "render_active", False):
+            # A node from Blender's search or Add > Group is placed at once, and a Mode menu's
+            # change shows or hides the inputs it uses: in any tree with an ACE node, a tree
+            # holding only controllers included. Neither writes when nothing changed.
+            with utils.logged_errors("handlers._note_scene_edits#placement"):
+                from ...nodes import placement
+
+                placement.place_new_nodes(tree, scene)
+                placement.sync_tree_mode_sockets(tree)
+        if not FrontendTracker._tree_is_ace_managed(tree):
+            continue
+        seen_targets.add(key)
+        engine.frontends.request_recompile(tree, verify_content=True)
+    if any(_id_type_name(_original_id(update)) == "Scene" for update in getattr(depsgraph, "updates", [])):
+        # A strip added, deleted or copied in the Sequencer: which sources ACE previews raw changes.
+        # ACE's own mute writes leave the set as it is.
+        with utils.logged_errors("handlers._note_scene_edits#sequencer"):
+            from .. import sequencer
+
+            if sequencer.tagged_source_ids(scene) != getattr(engine, "sequencer_source_ids", frozenset()):
+                engine.frontends.request_recompile(None)
+    ignored_links = getattr(engine, "ignored_links", None)
+    if seen_targets and ignored_links:
+        # Blender checks links again when a tree changes, which makes the ignored ones valid.
+        with utils.logged_errors("handlers._note_scene_edits#ignored"):
+            from ...nodes.link_rules import mark_ignored_links
+
+            mark_ignored_links(ignored_links)
+
+
 @persistent
 def depsgraph_update_handler(scene, depsgraph):
     """bpy.app.handlers.depsgraph_update_post: react to node-tree edits in real time."""
@@ -366,64 +432,11 @@ def depsgraph_update_handler(scene, depsgraph):
     if engine is None:
         return
 
-    # Only the trees that changed are marked: a node-tree update, or a material's, a World's or
-    # a light's (their embedded tree). Object updates mark nothing. Which trees an object uses
-    # (its modifiers, their values, its material slots) is owner membership, compared on every
-    # compile poll; and every proxy write re-evaluates the objects that read it, so their
-    # updates are mostly ACE's own.
-    seen_targets: set[int] = set()
-    placed_trees: set[int] = set()
-    for update in getattr(depsgraph, "updates", []):
-        _id = _original_id(update)
-        bl_idname = _id_type_name(_id)
-        if bl_idname in {"GeometryNodeTree", "ShaderNodeTree"}:
-            tree = _id
-        elif bl_idname in _EMBEDDED_TREE_OWNERS or bl_idname.endswith("Light"):
-            tree = getattr(_id, "node_tree", None) if _id is not None else None
-        else:
-            continue
-        if tree is None:
-            continue
-        try:
-            key = int(tree.as_pointer())
-        except Exception as exc:
-            utils.note_swallowed("handlers.depsgraph_update_handler#pointer", exc)
-            key = id(tree)
-        if key in placed_trees:
-            continue
-        placed_trees.add(key)
-        if not getattr(engine, "render_active", False):
-            # A node from Blender's search or Add > Group is placed at once, and a Mode menu's
-            # change shows or hides the inputs it uses: in any tree with an ACE node, a tree
-            # holding only controllers included. Neither writes when nothing changed.
-            with utils.logged_errors("handlers.depsgraph_update_handler#placement"):
-                from ...nodes import placement
-
-                placement.place_new_nodes(tree, scene)
-                placement.sync_tree_mode_sockets(tree)
-        if not FrontendTracker._tree_is_ace_managed(tree):
-            continue
-        seen_targets.add(key)
-        engine.frontends.request_recompile(tree, verify_content=True)
-    if any(_id_type_name(_original_id(update)) == "Scene" for update in getattr(depsgraph, "updates", [])):
-        # A strip added, deleted or copied in the Sequencer: which sources ACE previews raw changes.
-        # ACE's own mute writes leave the set as it is.
-        with utils.logged_errors("handlers.depsgraph_update_handler#sequencer"):
-            from .. import sequencer
-
-            if sequencer.tagged_source_ids(scene) != getattr(engine, "sequencer_source_ids", frozenset()):
-                engine.frontends.request_recompile(None)
+    _note_scene_edits(engine, scene, depsgraph)
     with utils.logged_errors("handlers.depsgraph_update_handler#mirror"):
         from ...nodes.shader.mirror import read_back
 
         read_back(scene, depsgraph)  # an edit can change a shader controller's value: no write when it doesn't
-    ignored_links = getattr(engine, "ignored_links", None)
-    if seen_targets and ignored_links:
-        # Blender checks links again when a tree changes, which makes the ignored ones valid.
-        with utils.logged_errors("handlers.depsgraph_update_handler#ignored"):
-            from ...nodes.link_rules import mark_ignored_links
-
-            mark_ignored_links(ignored_links)
 
 
 def auto_compile_timer():
