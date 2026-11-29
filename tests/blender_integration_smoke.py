@@ -2556,6 +2556,86 @@ def _check_live_session(addon_key, engine, scene):
     print(f"[ACE smoke] live session: {session.frames} frames, {session.late_frames} late; scene restored")
 
 
+def _check_dropped_frames_match_bake(addon_key, engine, scene, src):
+    """Playback that drops frames (Sync to Audio) catches them up: stateful values equal the bake."""
+    import numpy as np
+
+    settings = scene.audiocore.engine_settings
+    saved = (settings.ace_parallel_mode, src.source_type, src.filepath, scene.frame_start, scene.frame_end)
+    settings.ace_parallel_mode = "threads_io"
+    engine.bake.store.clear(str(src.stable_id))
+    tmp_dir = tempfile.mkdtemp(prefix="ace_smoke_drop_")
+    wav_path = os.path.join(tmp_dir, "tone.wav")
+    _write_test_wav(wav_path, seconds=6.0)
+    src.source_type = "FILE"
+    src.filepath = wav_path
+    scene.frame_start, scene.frame_end = 1, 140
+    obj, tree = _new_gn_tree(scene, "ACE_Smoke_Dropped")
+    try:
+        source = _add_ace_node(addon_key, tree, "input", "src", "Source")
+        lufs = _add_ace_node(addon_key, tree, "audio", "loudness", "LUFS", mode="lufs")
+        transient = _add_ace_node(addon_key, tree, "audio", "transient", "Transient")
+        tree.links.new(source.outputs["Audio"], lufs.inputs["Audio"])
+        tree.links.new(source.outputs["Audio"], transient.inputs["Audio"])
+        engine.compiler.compile_scene_frontends(scene)
+        # The file's probe recompiles once, to the file's own sample rate: let it happen first.
+        import time
+        handlers_mod = importlib.import_module(f"{addon_key}.core.engine.handlers")
+        t_settle = last_change = time.monotonic()
+        marker = engine.compiler._last_compile_time
+        while time.monotonic() - last_change < 0.5 and time.monotonic() - t_settle < 10.0:
+            scene.frame_set(1 + int((time.monotonic() - t_settle) * 24) % 24)
+            handlers_mod.auto_compile_timer()
+            if engine.compiler._last_compile_time != marker:
+                marker, last_change = engine.compiler._last_compile_time, time.monotonic()
+            time.sleep(1.0 / 24.0)
+        scene.frame_set(scene.frame_end)  # away from frame 1, so playing from it starts fresh
+        keys = list(engine.graphs[str(src.stable_id)].output_attr_keys)
+        played = {}
+        engine._is_timeline_moving = lambda: True
+        try:
+            # Gaps as playback drops frames under load; the late ones are past every settle, so a
+            # reset and a replay there would not start from the first frame.
+            dropped = (9, 10, 20, 90, 91, 92, 110, 125)
+            for frame in [f for f in range(1, 131) if f not in dropped]:
+                engine.latest_values.clear()
+                scene.frame_set(frame)
+                played[frame] = dict(engine.latest_values)
+        finally:
+            engine.__dict__.pop("_is_timeline_moving", None)
+        now = list(engine.graphs[str(src.stable_id)].output_attr_keys)
+        _assert(now == keys, f"The signals changed while playing: {keys} -> {now}")
+        _assert(engine.bake.bake_source_to_cache(src, tree=tree, scene=scene), "Bake did not start")
+        deadline = time.monotonic() + 60.0
+        while str(src.get("ace_bake_status", "")) == "baking" and time.monotonic() < deadline:
+            engine.bake.flush_bake_results()
+            time.sleep(0.05)
+        engine.bake.flush_bake_results()
+        _assert(str(src.get("ace_bake_status", "")) == "done", f"Bake ended as {src.get('ace_bake_status')!r}: {src.get('ace_bake_error')!r}")
+        view = engine.bake.store.read(str(src.stable_id))
+        _assert(view is not None, "The bake left no store")
+        _assert(set(keys) <= set(view.series), f"Played {sorted(keys)}, baked {sorted(view.series)}")
+        mismatches, compared = [], 0
+        for key in keys:
+            series = view.series.get(key)
+            _assert(series is not None, f"The bake has no curve for {key}")
+            for frame, values in played.items():
+                if not isinstance(values.get(key), float):
+                    continue
+                compared += 1
+                baked = float(series[frame - view.frame_start])
+                if abs(baked - float(np.float32(values[key]))) > 1e-6:
+                    mismatches.append((key, frame, baked, values[key]))
+        _assert(compared > 0, "No played value to compare the bake with")
+        _assert(not mismatches, f"Dropped frames moved {len(mismatches)} values off the bake, first: {mismatches[:3]}")
+        print(f"[ACE smoke] dropped frames: {compared} values equal the bake")
+    finally:
+        engine.bake.store.clear(str(src.stable_id))
+        bpy.data.objects.remove(obj, do_unlink=True)
+        bpy.data.node_groups.remove(tree)
+        (settings.ace_parallel_mode, src.source_type, src.filepath, scene.frame_start, scene.frame_end) = saved
+
+
 def _check_file_source_drives_proxy(addon_key, engine, scene, src, parallel_mode="threads_io"):
     """A file source wired to RMS, LUFS and a splitter writes values that follow the audio, and bakes."""
     scene.audiocore.engine_settings.ace_parallel_mode = parallel_mode
@@ -2831,6 +2911,7 @@ def main():
 
     _check_file_source_drives_proxy(addon_key, engine, scene, src, parallel_mode="threads_io")
     _check_file_source_drives_proxy(addon_key, engine, scene, src, parallel_mode="processes_dsp")
+    _check_dropped_frames_match_bake(addon_key, engine, scene, src)
     _check_live_session(addon_key, engine, scene)
     _check_take_recording(addon_key, engine, scene)
     _check_shader_values_reach_scene(addon_key, scene, engine, src)

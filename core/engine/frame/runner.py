@@ -355,19 +355,27 @@ class FrameRunner(BlockSizing, GraphEvaluation):
         """After a seek, reset the stateful tasks and replay the frames before this one (ARCHITECTURE.md §3, Time).
 
         A task "seeks" when the last frame it computed is not the previous one: a jump, a
-        rewind, frames dropped in playback, or a new task started mid-timeline. The replay
-        runs only the stateful tasks and what feeds them, writes nothing, and starts no earlier
-        than the scene's first frame, where playback starts from fresh state too. A live input
-        can't be replayed, and a task that never forgets (a running sum) is left as it is.
+        rewind, or a new task started mid-timeline. The replay runs only the stateful tasks and
+        what feeds them, writes nothing, and starts no earlier than the scene's first frame,
+        where playback starts from fresh state too. A live input can't be replayed, and a task
+        that never forgets (a running sum) is left as it is.
+
+        A few frames skipped going forward (playback dropping frames under Sync to Audio) are
+        caught up instead: when every such task last computed the same frame, and the gap is no
+        longer than its settle, only the skipped frames run and nothing is reset. That is what
+        playing every frame computes, for less than a settle.
         """
         source_ctx = getattr(graph, "source_context", None)
         if str(getattr(source_ctx, "source_type", "") or "").upper() == "LIVE":
             return
         frame = int(self.engine.current_frame)
         fps = float(ctx.fps)
+        cap = int(self._SETTLE_CAP_S * max(fps, 1.0) + 0.999)
         frame_start = frame
         need = []
+        lasts = set()
         longest = 0
+        catch_up = True
         for node_id, task in graph.tasks.items():
             settle = task.settle_frames(fps)
             if settle is None or settle <= 0:
@@ -377,13 +385,17 @@ class FrameRunner(BlockSizing, GraphEvaluation):
             if last in (frame, frame - 1) or (last < 0 and frame <= frame_start):
                 continue
             need.append(node_id)
+            lasts.add(last)
             longest = max(longest, int(settle))
+            catch_up = catch_up and 0 <= last < frame - 1 and frame - 1 - last <= min(int(settle), cap)
         if not need:
             return
-        cap = int(self._SETTLE_CAP_S * max(fps, 1.0) + 0.999)
-        first = max(frame_start, frame - min(longest, cap))
-        for node_id in need:
-            graph.tasks[node_id].reset_state()
+        if catch_up and len(lasts) == 1:
+            first = next(iter(lasts)) + 1
+        else:
+            first = max(frame_start, frame - min(longest, cap))
+            for node_id in need:
+                graph.tasks[node_id].reset_state()
         plan = self._graph_eval_plan_for_targets(graph, need)
         sources = [graph.tasks[node_id] for node_id in plan if isinstance(graph.tasks.get(node_id), SourceTask)]
         t0 = time.perf_counter()
