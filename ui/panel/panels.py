@@ -345,6 +345,7 @@ class ACE_PT_sub_engine_settings(bpy.types.Panel):
             return
         layout = self.layout
         property_split_row(layout, "Sample Rate").prop(eng_settings, "ace_file_working_sample_rate", expand=True)
+        property_column(layout).prop(eng_settings, "ace_mute_strips_during_preview")
         layout.operator("audiocore.reset_engine", icon="FILE_REFRESH")
 
 
@@ -386,6 +387,7 @@ class ACE_PT_audio_sources(bpy.types.Panel):
             col.prop(active_source, "source_type", text="Type")
             if active_source.source_type == 'FILE':
                 col.prop(active_source, "filepath", text="File")
+                _draw_source_strip(layout, context, active_source)
             else:
                 col.prop(active_source, "live_transport", text="Input Method")
                 if str(getattr(active_source, "live_transport", "SOUNDDEVICE") or "SOUNDDEVICE") == "UDP":
@@ -428,6 +430,27 @@ class ACE_PT_audio_sources(bpy.types.Panel):
             err_row.alert = True
             err_row.label(text=file_error, icon="ERROR")
 
+
+
+def _draw_source_strip(layout, context, source) -> None:
+    """Add to Sequencer, or the strip ACE added: its name and channel, and Snap Back when it moved."""
+    from ...core import sequencer
+
+    strip = sequencer.strip_for_source(context.scene, getattr(source, "stable_id", ""))
+    if strip is None:
+        row = layout.row()
+        row.enabled = bool(str(getattr(source, "filepath", "") or "").strip()) and not str(getattr(source, "ace_source_error", "") or "")
+        row.operator("audiocore.add_source_strip", icon="SEQUENCE")
+        return
+    box = layout.column(align=True)
+    box.label(text=f"Sequencer: {strip.name}, channel {int(strip.channel)}{' (muted)' if strip.mute else ''}", icon="SEQUENCE")
+    moved = sequencer.misalignment(strip, context.scene)
+    if moved is not None:
+        warn = box.row()
+        warn.alert = True
+        warn.label(text=moved, icon="ERROR")
+        box.operator("audiocore.snap_source_strip", icon="SNAP_ON")
+    box.operator("audiocore.remove_source_strip", icon="X")
 
 
 def _source_is_configured(source) -> bool:

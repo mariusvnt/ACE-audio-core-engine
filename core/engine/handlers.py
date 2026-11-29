@@ -155,7 +155,21 @@ def _render_notes(engine, scene) -> list:
                 f"Controllers on {', '.join(objects[:3])}{' and more' if len(objects) > 3 else ''} render exactly "
                 "over a range rendered from its first frame, or on frames playback has cached."
             )
+    with utils.logged_errors("handlers._render_notes#sequencer"):
+        from .. import sequencer
+
+        notes.extend(sequencer.render_notes(scene))
     return notes
+
+
+def _apply_strip_mutes(engine, scene) -> None:
+    """A render mixes ACE's strips in, so it unmutes those muted for a band preview; after it, they go back."""
+    if not (utils.is_main_thread() or utils.on_locked_job_thread()):
+        return
+    with utils.logged_errors("handlers._apply_strip_mutes"):
+        from .. import sequencer
+
+        sequencer.apply_preview_mute(scene, engine)
 
 
 @persistent
@@ -177,6 +191,7 @@ def render_init_handler(scene):
         return
     engine.render_active = True
     engine.render_frames_done = set()
+    _apply_strip_mutes(engine, scene)
     engine.render_notes = []
     with utils.logged_errors("handlers.render_init_handler"):
         engine.render_notes = _render_notes(engine, scene)
@@ -191,6 +206,7 @@ def render_complete_handler(scene):
     if engine is not None:
         engine.render_active = False
         engine.render_frames_done = set()
+        _apply_strip_mutes(engine, scene)
 
 
 @persistent
@@ -277,6 +293,7 @@ def render_cancel_handler(scene):
         engine.diagnostics._mark_render_complete(scene, cancelled=True)
         engine.render_active = False
         engine.render_frames_done = set()
+        _apply_strip_mutes(engine, scene)
     render_post_handler(scene)
 
 
@@ -388,6 +405,14 @@ def depsgraph_update_handler(scene, depsgraph):
             continue
         seen_targets.add(key)
         engine.frontends.request_recompile(tree, verify_content=True)
+    if any(_id_type_name(_original_id(update)) == "Scene" for update in getattr(depsgraph, "updates", [])):
+        # A strip added, deleted or copied in the Sequencer: which sources ACE previews raw changes.
+        # ACE's own mute writes leave the set as it is.
+        with utils.logged_errors("handlers.depsgraph_update_handler#sequencer"):
+            from .. import sequencer
+
+            if sequencer.tagged_source_ids(scene) != getattr(engine, "sequencer_source_ids", frozenset()):
+                engine.frontends.request_recompile(None)
     with utils.logged_errors("handlers.depsgraph_update_handler#mirror"):
         from ...nodes.shader.mirror import read_back
 

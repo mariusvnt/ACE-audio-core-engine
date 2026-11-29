@@ -175,6 +175,9 @@ class GraphBuild:
                     and upstream_node is not None
                     and (str(getattr(upstream_node, "category", "")), str(getattr(upstream_node, "type", ""))) == SOURCE_KIND
                 ):
+                    tapped_uid = str(getattr(getattr(upstream_task, "source_context", None), "stable_id", "") or "")
+                    if tapped_uid and tapped_uid in ctx.sequencer_source_ids:
+                        continue  # its strip plays it in Blender: ACE would play it twice
                     auto_preview_passthrough_specs.append((str(upstream_node_id), int(upstream_sock_idx)))
                     continue
                 auto_task_id = f"__ace_auto_preview__{upstream_node_id}_{int(upstream_sock_idx)}"

@@ -456,7 +456,9 @@ class TestMultiFrontendCompile(unittest.TestCase):
         self.assertFalse(compiled)
         self.assertFalse(engine.frontends._pending_scene_rebuild)
 
-    def test_object_property_dirty_recompile_is_absorbed_by_membership_gate(self):
+    def test_a_requested_scene_recompile_compiles_with_membership_unchanged(self):
+        """A setting change or a Sequencer strip asks for the whole scene: that compiles (only an
+        unforced scene rebuild, as undo recovery leaves, is absorbed)."""
         engine = self._engine_shell()
         frontend_ref = self.abs_mod.ACEFrontendRef(
             uid="frontend_shader",
@@ -481,15 +483,18 @@ class TestMultiFrontendCompile(unittest.TestCase):
         engine.frontends._pending_tree = None
         engine.frontends._dirty_trees = set()
         engine.frontends.discover_scene_frontends = lambda _scene: [discovery]
-        engine.compiler.compile_scene_frontends = lambda *_args, **_kwargs: self.fail("compile_scene_frontends should be skipped")
+        calls = []
+        engine.compiler.compile_scene_frontends = lambda *_args, **_kwargs: calls.append(1)
 
         engine.frontends.request_recompile(None)
         engine.frontends._last_dirty_time = 0.0
         engine.frontends._first_dirty_time = 0.0
         compiled = engine.frontends._maybe_compile_dirty(_FakeScene())
 
-        self.assertFalse(compiled)
+        self.assertTrue(compiled)
+        self.assertEqual(calls, [1])
         self.assertFalse(engine.frontends._pending_scene_rebuild)
+        self.assertFalse(engine.frontends._maybe_compile_dirty(_FakeScene()))  # answered once
 
     def test_sink_bindings_follow_the_sink_names_of_the_tree(self):
         """GN values go to the proxy, shader values to one scene property, both under the node's own name."""

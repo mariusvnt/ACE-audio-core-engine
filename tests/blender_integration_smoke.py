@@ -360,6 +360,154 @@ def _check_band_preview_plays_its_band(addon_key, scene, engine, src):
     print(f"[ACE smoke] band preview: band {bounds}, {below:.2%} of its energy below 700 Hz")
 
 
+def _check_source_strip(addon_key, scene, engine, src):
+    """Add to Sequencer: a tagged strip at the first frame that Blender plays and renders, kept in step."""
+    import time
+
+    import numpy as np
+
+    sequencer = importlib.import_module(f"{addon_key}.core.sequencer")
+    handlers = importlib.import_module(f"{addon_key}.core.engine.handlers")
+    ace = scene.audiocore
+    tmp_dir = tempfile.mkdtemp(prefix="ace_smoke_strip_")
+    wav_a, wav_b = os.path.join(tmp_dir, "a.wav"), os.path.join(tmp_dir, "b.wav")
+    _write_test_wav(wav_a)
+    _write_test_wav(wav_b, seconds=2.0)
+    render = scene.render
+    saved = (src.source_type, src.filepath, scene.frame_start, scene.frame_end, ace.active_audio_source_index,
+             render.filepath, render.engine, render.resolution_x, render.resolution_y, render.resolution_percentage,
+             render.image_settings.media_type, render.image_settings.file_format, render.ffmpeg.format,
+             render.ffmpeg.codec, render.ffmpeg.audio_codec, render.use_sequencer)
+    engine.bake.store.clear(str(src.stable_id))
+    src.source_type = "FILE"
+    src.filepath = wav_a
+    engine.probes._probe_source_metadata(src)
+    scene.frame_start, scene.frame_end = 3, 74
+    src_uid = str(src.stable_id)
+    ace.active_audio_source_index = [str(s.stable_id) for s in ace.audio_sources].index(src_uid)
+    editor = scene.sequence_editor_create()
+    user_strip = editor.strips.new_sound("User Strip", wav_b, 1, 1)  # the user's own, on channel 1
+    obj, tree = _new_gn_tree(scene, "ACE_Smoke_Strip")
+    compiles = []
+    original_compile = engine.compiler.compile_scene_frontends
+
+    def poll():
+        time.sleep(0.4)  # the compile poll waits for a quiet moment
+        handlers.auto_compile_timer()
+
+    try:
+        source = _add_ace_node(addon_key, tree, "input", "src", "Source")
+        tree.interface.new_socket("Audio", in_out="OUTPUT", socket_type="NodeSocketBundle")
+        group_out = next(n for n in tree.nodes if n.bl_idname == "NodeGroupOutput")
+        tree.links.new(source.outputs["Audio"], group_out.inputs["Audio"])
+        engine.compiler.compile_scene_frontends(scene)
+        taps = lambda: [spec for g in engine.graphs.values() for spec in g.auto_preview_passthrough_specs]  # noqa: E731
+        _assert(taps(), "The Group Output does not preview the source before it has a strip")
+
+        _assert(bpy.ops.audiocore.add_source_strip() == {"FINISHED"}, "Add to Sequencer failed")
+        strip = sequencer.strip_for_source(scene, src.stable_id)
+        _assert(strip is not None and strip.get("ace_source_id") == src.stable_id, "The strip is not tagged with the source")
+        _assert((int(strip.content_start), int(strip.channel)) == (3, 2), f"Strip at frame {strip.content_start}, channel {strip.channel}")
+        _assert(bpy.ops.audiocore.add_source_strip.poll() is False, "Add to Sequencer is offered twice")
+        poll()
+        _assert(not taps(), "ACE still previews a source Blender plays from its strip")
+
+        src.filepath = wav_b  # a new file replaces the sound, on the same channel
+        strip = sequencer.strip_for_source(scene, src.stable_id)
+        _assert(os.path.samefile(bpy.path.abspath(strip.sound.filepath), wav_b), f"The strip plays {strip.sound.filepath}")
+        _assert(int(strip.channel) == 2 and len(sequencer.strips_for_source(scene, src.stable_id)) == 1, "The new sound moved")
+        src.filepath = wav_a
+        engine.probes._probe_source_metadata(src)
+
+        # A band preview: ACE's strips go quiet, with no second compile; the user's strip is left alone.
+        split = _add_ace_node(addon_key, tree, "audio", "frequency_splitter", "Splitter")
+        preview = _add_ace_node(addon_key, tree, "output", "preview_sink", "Preview")
+        tree.links.new(source.outputs["Audio"], split.inputs[0])
+        tree.links.new(split.outputs[1], preview.inputs[0])
+        user_strip.mute = True
+        engine.compiler.compile_scene_frontends(scene)
+        strip = sequencer.strip_for_source(scene, src.stable_id)
+        _assert(strip.mute and strip.get("ace_muted"), "A band preview left the strip playing")
+        engine.compiler.compile_scene_frontends = lambda *a, **k: (compiles.append(1), original_compile(*a, **k))[1]
+        bpy.context.view_layer.update()
+        poll()
+        _assert(not compiles, f"Muting the strip recompiled {len(compiles)} time(s)")
+
+        # A render mixes the strip in: unmuted for it, muted again after.
+        render.engine = "BLENDER_WORKBENCH"
+        render.resolution_x = render.resolution_y = 32
+        render.resolution_percentage = 100
+        render.image_settings.media_type = "VIDEO"
+        render.image_settings.file_format = "FFMPEG"
+        render.ffmpeg.format, render.ffmpeg.codec = "MPEG4", "H264"
+        render.ffmpeg.audio_codec = "NONE"
+        handlers.render_init_handler(scene)
+        _assert(any("silent" in note for note in engine.render_notes), f"No silent-video note: {engine.render_notes}")
+        handlers.render_complete_handler(scene)
+        render.ffmpeg.audio_codec = "AAC"
+        render.use_sequencer = True
+        scene.frame_start, scene.frame_end = 3, 26
+        render.filepath = os.path.join(tmp_dir, "video_")
+        user_strip.mute = True
+        bpy.ops.render.render(animation=True)
+        videos = [f for f in os.listdir(tmp_dir) if f.startswith("video_")]
+        _assert(videos, "The FFmpeg render wrote no file")
+        import aud
+
+        mix = aud.Sound(os.path.join(tmp_dir, videos[0])).data()
+        _assert(mix.size and float(np.max(np.abs(mix))) > 0.01, "The rendered video has no sound from the strip")
+        _assert(strip.mute and strip.get("ace_muted"), "The render left the strip unmuted")
+        _assert(user_strip.mute, "ACE unmuted the user's strip")
+
+        tree.nodes.remove(preview)
+        engine.compiler.compile_scene_frontends = original_compile
+        engine.compiler.compile_scene_frontends(scene)
+        _assert(not strip.mute and "ace_muted" not in strip, "The strip stayed muted after the preview went")
+
+        strip.content_start = 10
+        _assert(sequencer.misalignment(strip, scene) is not None, "A slid strip reads as aligned")
+        _assert(bpy.ops.audiocore.snap_source_strip() == {"FINISHED"}, "Snap Back failed")
+        _assert(int(strip.content_start) == scene.frame_start and sequencer.misalignment(strip, scene) is None, "Snap Back left it apart")
+
+        # The user deletes the strip: ACE previews the source again, and doesn't bring the strip back.
+        engine.compiler.compile_scene_frontends(scene)
+        editor.strips.remove(strip)
+        engine.compiler.compile_scene_frontends = lambda *a, **k: (compiles.append(1), original_compile(*a, **k))[1]
+        bpy.context.view_layer.update()
+        poll()
+        engine.compiler.compile_scene_frontends = original_compile
+        _assert(compiles, "Deleting the strip did not recompile")
+        _assert(taps() and sequencer.strip_for_source(scene, src.stable_id) is None, "The deleted strip came back, or no tap")
+
+        _assert(bpy.ops.audiocore.add_source_strip() == {"FINISHED"}, "Add to Sequencer failed again")
+        src.source_type = "LIVE"
+        _assert(sequencer.strip_for_source(scene, src.stable_id) is None, "A live input kept its strip")
+        src.source_type = "FILE"
+        src.filepath = wav_a
+
+        # Removing a source removes its strip.
+        bpy.ops.audiocore.add_audio_source()
+        other = ace.audio_sources[ace.active_audio_source_index]
+        other.filepath = wav_b
+        _assert(bpy.ops.audiocore.add_source_strip() == {"FINISHED"}, "Add to Sequencer failed for a second source")
+        other_uid = str(other.stable_id)
+        _assert(bpy.ops.audiocore.remove_audio_source() == {"FINISHED"}, "Remove Source failed")
+        _assert(not sequencer.strips_for_source(scene, other_uid), "The removed source left its strip")
+        # Adding and removing a source can move the collection: find the source again.
+        src = next(s for s in ace.audio_sources if str(s.stable_id) == src_uid)
+        print("[ACE smoke] source strip: tagged, kept in step, muted for a band preview, rendered with sound")
+    finally:
+        engine.compiler.compile_scene_frontends = original_compile
+        for strip in list(scene.sequence_editor.strips_all):
+            scene.sequence_editor.strips.remove(strip)
+        bpy.data.objects.remove(obj, do_unlink=True)
+        bpy.data.node_groups.remove(tree)
+        (src.source_type, src.filepath, scene.frame_start, scene.frame_end, ace.active_audio_source_index,
+         render.filepath, render.engine, render.resolution_x, render.resolution_y, render.resolution_percentage,
+         render.image_settings.media_type, render.image_settings.file_format, render.ffmpeg.format,
+         render.ffmpeg.codec, render.ffmpeg.audio_codec, render.use_sequencer) = saved
+
+
 def _check_computed_link_values(addon_key, scene):
     """Values computed for a linked input match what Blender's own evaluation gives."""
     driven = importlib.import_module(f"{addon_key}.nodes.driven_values")
@@ -2919,7 +3067,9 @@ def main():
     _check_envelope_matches_reference(addon_key, scene, engine)
     _check_running_total_and_gate_match_reference(addon_key, scene)
     _check_shader_controllers(addon_key, scene, engine, src)
+    _check_band_preview_plays_its_band(addon_key, scene, engine, src)
     blender_editor_checks.run_all(addon_key, scene, engine, src)
+    _check_source_strip(addon_key, scene, engine, src)  # adds and removes a source: src is stale after it
     _check_compile_writes_nothing(addon_key, scene, engine)
     _check_sink_name_collisions_are_repaired_once(addon_key, scene, engine)
     _check_linked_tree_compiles(addon_key, scene, engine)
@@ -2936,7 +3086,6 @@ def main():
     _check_selection_follows_sources(addon_key, scene)
     _check_new_source_takes_input_name(addon_key, scene)
     _check_viewer_previews_audio(addon_key, scene, engine)
-    _check_band_preview_plays_its_band(addon_key, scene, engine, src)
     _check_cosmetic_edits_do_not_recompile(addon_key, scene, engine)
     _check_source_list_instances(addon_key, scene, engine)
     _check_group_rebuild_keeps_input_values(addon_key, scene)

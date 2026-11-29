@@ -87,6 +87,29 @@ def _on_live_routing_change(self, context):
         _adopt_live_name(self, getattr(context, "scene", None))
 
 
+def _same_file(a: str, b: str) -> bool:
+    def norm(path):
+        return os.path.normcase(os.path.normpath(bpy.path.abspath(str(path or ""))))
+    return norm(a) == norm(b)
+
+
+def _sync_source_strip(source) -> None:
+    """Keep the source's Sequencer strip in step: a new file replaces its sound, Live or no file removes it."""
+    with utils.logged_errors("properties._sync_source_strip"):
+        from .core import sequencer
+
+        scene = getattr(source, "id_data", None)
+        uid = str(getattr(source, "stable_id", "") or "")
+        strip = sequencer.strip_for_source(scene, uid)
+        if strip is None:
+            return  # none added, or the user deleted it: it stays deleted
+        filepath = str(getattr(source, "filepath", "") or "").strip()
+        if str(source.source_type) != "FILE" or not filepath or source.ace_source_error:
+            sequencer.remove_strips(scene, uid)
+        elif not _same_file(getattr(getattr(strip, "sound", None), "filepath", ""), filepath):
+            sequencer.replace_sound(scene, source)
+
+
 def _on_filepath_change(self, context):
     """Validate the selected filepath immediately and write ace_source_error."""
     fp = str(getattr(self, "filepath", "") or "").strip()
@@ -105,6 +128,7 @@ def _on_filepath_change(self, context):
         with utils.logged_errors("properties._on_filepath_change#3"):
             stem = os.path.splitext(os.path.basename(fp.replace("\\", "/")))[0]
             _adopt_source_name(self, stem, getattr(context, "scene", None))
+    _sync_source_strip(self)
     _on_engine_runtime_setting_change(self, context)
 
 
@@ -119,6 +143,7 @@ def _on_source_type_change(self, context):
     _clear_tempo_detection_state(self)
     with utils.logged_errors("properties._on_source_type_change#2"):
         _adopt_live_name(self, getattr(context, "scene", None))
+    _sync_source_strip(self)  # Blender can't play a live input: its strip goes
     # Invalidate engine caches and force a recompile so the new source type
     # takes effect immediately (clears probe cache, stale parallel futures, etc.)
     _on_engine_runtime_setting_change(self, context)
@@ -430,6 +455,15 @@ class ACEEngineSettings(bpy.types.PropertyGroup):
         name="High quality audio preview",
         description="Enable Numba acceleration for high quality time-domain preview filtering.",
         default=True,
+    )
+    ace_mute_strips_during_preview: bpy.props.BoolProperty(                                                                        # type: ignore
+        name="Mute Strips During Preview",
+        description=(
+            "While an Audio Preview node or a band linked to the Group Output plays, mute the sources' "
+            "Sequencer strips, so the band is heard alone. Renders always include the strips"
+        ),
+        default=True,
+        update=_on_engine_runtime_setting_change,
     )
     ace_preview_block_size: bpy.props.EnumProperty(                                                                                # type: ignore
         name="Preview Block",

@@ -10,6 +10,7 @@ from ....properties import ACEAudioSource
 from ...abstract_tree import ACEAbstractTree
 from ...id_management import ACEIdManager
 from ...proxy.manager import ACEProxyManager
+from ... import sequencer
 from ..common import FRONTEND_KIND_SHADER, _ACECompiledFrontendSnapshot, close_task
 from .graph_build import GraphBuild
 from .required_nodes import RequiredNodes
@@ -34,6 +35,9 @@ class _CompileContext:
     manual_preview_winner_id: Any
     has_manual_preview: Any
     sink_writes_allowed: Any
+    sequencer_source_ids: Any = frozenset()  # sources with a Sequencer strip: Blender plays them
+
+
 class GraphCompiler(SampleRates, RequiredNodes, GraphBuild):
     """Compile scene frontends into per-source runtime task graphs."""
 
@@ -131,6 +135,7 @@ class GraphCompiler(SampleRates, RequiredNodes, GraphBuild):
         self.engine.abstract_tree_ref = abstract_tree
         self.engine.writer = ACEProxyManager(abstract_tree)
         manual_preview_winner_id, has_manual_preview = self._resolve_preview_winner(abstract_tree)
+        self.engine.sequencer_source_ids = sequencer.tagged_source_ids(blender_scene)
         ctx = _CompileContext(
             abstract_tree=abstract_tree,
             blender_scene=blender_scene,
@@ -145,6 +150,7 @@ class GraphCompiler(SampleRates, RequiredNodes, GraphBuild):
             manual_preview_winner_id=manual_preview_winner_id,
             has_manual_preview=has_manual_preview,
             sink_writes_allowed=sink_writes_allowed,
+            sequencer_source_ids=self.engine.sequencer_source_ids,
         )
         for runtime in source_runtime:
             self._build_source_graph(ctx, runtime)
@@ -162,6 +168,9 @@ class GraphCompiler(SampleRates, RequiredNodes, GraphBuild):
             self._prune_stale_scene_properties(blender_scene, sources)
             # The bakes, laid out onto what the frontends read (core/bake_store.py).
             self.engine.bake.after_compile(sources, blender_scene)
+            # A band preview plays alone: the strips of the sources go quiet meanwhile.
+            with utils.logged_errors("compiler.GraphCompiler._compile_signals#sequencer"):
+                sequencer.apply_preview_mute(blender_scene, self.engine)
 
         self._last_compile_time = time.time()
 
@@ -359,6 +368,7 @@ class GraphCompiler(SampleRates, RequiredNodes, GraphBuild):
         self._compiled_tree_frontend_uid = self.engine.frontends._tree_frontend_uid(resolved_preferred_tree)
         self._compiled_tree_bl_idname = str(getattr(resolved_preferred_tree, "bl_idname", "") or "")
         self.engine.frontends._pending_scene_rebuild = False
+        self.engine.frontends._forced_recompile = False  # this compile answers the requests made before it
         self.engine.frontends._dirty_frontend_uids.clear()
         # After the name repair, so its writes don't count as edits.
         self.engine.frontends.record_compiled_content(frontends)

@@ -15,6 +15,7 @@ from .. import utils
 from ..core.engine.engine import ACEAudioEngine
 from ..core.input.reception import AudioReception, build_live_flow_identifier
 from ..core.proxy.manager import ACEProxyManager
+from ..core import sequencer
 def _supported_audio_filter_glob() -> str:
     with utils.logged_errors("n_panel_operators._supported_audio_filter_glob"):
         glob = AudioReception.supported_file_filter_glob()
@@ -252,6 +253,8 @@ class ACE_OT_remove_audio_source(bpy.types.Operator):
         src_uid = getattr(source, "stable_id", "") or ""
 
         ACEProxyManager.delete_proxy_for_source(source)
+        with utils.logged_errors("n_panel_operators.ACE_OT_remove_audio_source.execute#strip"):
+            sequencer.remove_strips(context.scene, src_uid)
 
         ace.audio_sources.remove(idx)
 
@@ -269,6 +272,81 @@ class ACE_OT_remove_audio_source(bpy.types.Operator):
         _refresh_source_list(context.scene)
         return {'FINISHED'}
     
+
+def _active_file_source(context):
+    """The active source when it is a file source with a readable file; None otherwise."""
+    _ace, source = utils._get_active_source(context)
+    if source is None or str(getattr(source, "source_type", "") or "") != "FILE":
+        return None
+    if not str(getattr(source, "filepath", "") or "").strip() or str(getattr(source, "ace_source_error", "") or ""):
+        return None
+    return source
+
+
+def _recompile(context) -> None:
+    engine = ACEAudioEngine.get_instance(context.scene)
+    if engine is not None:
+        engine.request_recompile(None)
+
+
+class ACE_OT_add_source_strip(bpy.types.Operator):
+    """Add the file to the Video Sequencer at the scene's first frame, where ACE reads it, so Blender plays it and renders it into videos"""
+    bl_idname = "audiocore.add_source_strip"
+    bl_label = "Add to Sequencer"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        source = _active_file_source(context)
+        return source is not None and sequencer.strip_for_source(context.scene, source.stable_id) is None
+
+    def execute(self, context):
+        source = _active_file_source(context)
+        strip = sequencer.add_strip(context.scene, source) if source is not None else None
+        if strip is None:
+            self.report({'WARNING'}, "The source has no file to add")
+            return {'CANCELLED'}
+        _recompile(context)  # ACE no longer previews this source raw: Blender plays it
+        return {'FINISHED'}
+
+
+class ACE_OT_remove_source_strip(bpy.types.Operator):
+    """Remove the source's sound strip from the Video Sequencer"""
+    bl_idname = "audiocore.remove_source_strip"
+    bl_label = "Remove from Sequencer"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        _ace, source = utils._get_active_source(context)
+        return source is not None and sequencer.strip_for_source(context.scene, source.stable_id) is not None
+
+    def execute(self, context):
+        _ace, source = utils._get_active_source(context)
+        if source is None or not sequencer.remove_strips(context.scene, source.stable_id):
+            return {'CANCELLED'}
+        _recompile(context)
+        return {'FINISHED'}
+
+
+class ACE_OT_snap_source_strip(bpy.types.Operator):
+    """Move the strip's sound back to the scene's first frame, where ACE reads the file"""
+    bl_idname = "audiocore.snap_source_strip"
+    bl_label = "Snap Back"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        _ace, source = utils._get_active_source(context)
+        strip = sequencer.strip_for_source(context.scene, source.stable_id) if source is not None else None
+        return strip is not None and sequencer.misalignment(strip, context.scene) is not None
+
+    def execute(self, context):
+        _ace, source = utils._get_active_source(context)
+        for strip in sequencer.strips_for_source(context.scene, source.stable_id):
+            sequencer.snap_back(strip, context.scene)
+        return {'FINISHED'}
+
 
 class ACE_OT_update_splitter_bands(bpy.types.Operator):
     bl_idname = "ace.update_splitter_bands"
@@ -836,6 +914,9 @@ classes = (
     ACE_OT_add_audio_sources_from_files,
     ACE_OT_add_audio_source,
     ACE_OT_remove_audio_source,
+    ACE_OT_add_source_strip,
+    ACE_OT_remove_source_strip,
+    ACE_OT_snap_source_strip,
     ACE_OT_update_splitter_bands,
     ACE_OT_even_splitter_freqs,
     ACE_OT_sort_split_freqs_on_release,

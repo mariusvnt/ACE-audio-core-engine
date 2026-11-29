@@ -457,7 +457,7 @@ class FrontendTracker:
             return False
         if self._is_compiling:
             return False
-        if self._pending_scene_rebuild and not self._dirty_frontend_uids and not membership_changed:
+        if self._pending_scene_rebuild and not self._forced_recompile and not self._dirty_frontend_uids and not membership_changed:
             self._pending_scene_rebuild = False
             self._first_dirty_time = 0.0
             return False

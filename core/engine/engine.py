@@ -42,6 +42,7 @@ class ACEAudioEngine:
         self.render_notes: list = []
         # Tree key -> links into ACE nodes that ACE ignores (nodes/link_rules.py), from the last compile.
         self.ignored_links: dict = {}
+        self.sequencer_source_ids: frozenset = frozenset()  # sources with a Sequencer strip, at the last compile
         # Sink names of shader measurements that a shader controller's Geometry Nodes copy reads
         # from proxies (nodes/shader/mirror.py): they are written there too.
         self.mirror_reads: set = set()
