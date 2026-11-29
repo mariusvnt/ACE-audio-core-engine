@@ -116,7 +116,10 @@ def _scenario_benchmark(atr, operator_count: int, frames: int = 180) -> Dict[str
         rms_values = []
         for task_idx, task in enumerate(stream_tasks):
             chunk = chunks[task_idx % len(chunks)]
-            rms_values.append(float(task.process({0: chunk}) or 0.0))
+            value = task.process({0: chunk})
+            if isinstance(value, tuple):  # Stereo gives Balance and Width
+                value = value[0]
+            rms_values.append(float(value or 0.0))
         stage_series["dsp"].append(time.perf_counter() - t0)
 
         t0 = time.perf_counter()

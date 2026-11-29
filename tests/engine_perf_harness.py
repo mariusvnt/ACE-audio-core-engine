@@ -343,11 +343,13 @@ def _build_engine_graph(ae, atr, abs_mod, operator_count: int, parallel_mode: st
     graph.live_source_task_ids = []
 
     # Measurement kinds of the registry, so the offload policy treats them as it would in a scene.
+    # Only stateless ones, which are all offloaded: a stateful node (Transient) stays on the main
+    # thread, where it would compete for the GIL with the stand-in worker thread below, which real
+    # worker processes do not, and the DSP ratio would measure that instead of the offload.
     stream_types = (
         ("loudness", atr.RMSLoudnessTask, {"mode": "rms"}),
         ("pitch", atr.PitchTask, {}),
         ("brightness", atr.BrightnessTask, {}),
-        ("transient", atr.TransientTask, {}),
         ("stereo", atr.StereoTask, {}),
     )
 
