@@ -423,17 +423,11 @@ class ACEAudioEngine:
     def get_dsp_node_profile_snapshot(self, reset: bool=False):
         return self.diagnostics.get_dsp_node_profile_snapshot(reset)
 
-    def get_perf_current(self):
-        return self.diagnostics.get_perf_current()
-
     def get_perf_snapshot(self, reset: bool=False):
         return self.diagnostics.get_perf_snapshot(reset)
 
     def get_runtime_diagnostics(self, reset: bool=False):
         return self.diagnostics.get_runtime_diagnostics(reset)
-
-    def get_runtime_diagnostics_current(self):
-        return self.diagnostics.get_runtime_diagnostics_current()
 
     @classmethod
     def preview_monitor_available(cls):

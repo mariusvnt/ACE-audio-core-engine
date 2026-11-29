@@ -15,9 +15,9 @@ class EngineDiagnostics:
 
     _PERF_STAGES = ("source_read", "dsp", "preview", "proxy_write", "ui_sync")
     _PERF_HISTORY_FRAMES = 360
+    _FRAME_TIME_WINDOW_S = 2.0  # seconds averaged by the Engine Status readout
     _DSP_NODE_PROFILE_SAMPLES = 1024
     _BLENDER_LATENCY_EVENT_TTL_S = 2.0
-    _CURRENT_LATENCY_SAMPLE_FRESHNESS_FRAMES = 2
 
     def __init__(self, engine):
         self.engine = engine
@@ -26,11 +26,12 @@ class EngineDiagnostics:
             stage: deque(maxlen=self._PERF_HISTORY_FRAMES) for stage in self._PERF_STAGES
         }
         self._perf_last_report: Dict[str, Dict[str, float]] = {}
+        # (end time, whole frame, source read, proxy write), in seconds
+        self._frame_times: deque[tuple[float, float, float, float]] = deque(maxlen=self._PERF_HISTORY_FRAMES)
         self._source_prefetch_history: deque[float] = deque(maxlen=self._PERF_HISTORY_FRAMES)
         self._source_prefetch_lock = threading.Lock()
         self._geometry_eval_history: deque[float] = deque(maxlen=self._PERF_HISTORY_FRAMES)
         self._render_history: deque[float] = deque(maxlen=self._PERF_HISTORY_FRAMES)
-        self._geometry_eval_last_frame: int = -10_000_000
         self._pending_geometry_events: list[Dict[str, Any]] = []
         self._render_start_ts: float = 0.0
         self._dsp_node_profile: Dict[str, deque[float]] = {}
@@ -52,14 +53,31 @@ class EngineDiagnostics:
         dur = max(float(duration_s), 0.0)
         self._perf_frame_accumulator[stage] = float(self._perf_frame_accumulator.get(stage, 0.0)) + dur
 
-    def _perf_finalize_frame(self):
+    def _perf_finalize_frame(self, elapsed_s: float | None = None):
+        """Close the frame's stage timings; *elapsed_s* is the main-thread time the whole frame took."""
         if not self._perf_enabled():
             self._perf_frame_accumulator.clear()
             return
+        if elapsed_s is not None:
+            self._frame_times.append((
+                time.perf_counter(),
+                max(float(elapsed_s), 0.0),
+                float(self._perf_frame_accumulator.get("source_read", 0.0)),
+                float(self._perf_frame_accumulator.get("proxy_write", 0.0)),
+            ))
         for stage in self._PERF_STAGES:
             val = float(self._perf_frame_accumulator.get(stage, 0.0))
             self._perf_history[stage].append(val)
         self._perf_frame_accumulator.clear()
+
+    def get_frame_time_average(self) -> Dict[str, float] | None:
+        """Mean main-thread times (ms) of the frames of the last window; None when there is none."""
+        oldest = time.perf_counter() - self._FRAME_TIME_WINDOW_S
+        recent = [entry for entry in list(self._frame_times) if entry[0] >= oldest]
+        if not recent:
+            return None
+        total, source, write = (sum(entry[i] for entry in recent) / len(recent) * 1000.0 for i in (1, 2, 3))
+        return {"total_ms": total, "source_ms": source, "write_ms": write}
 
     def get_perf_snapshot(self, reset: bool = False) -> Dict[str, Dict[str, float]]:
         report: Dict[str, Dict[str, float]] = {}
@@ -82,16 +100,6 @@ class EngineDiagnostics:
             if reset:
                 self._perf_history[stage].clear()
         self._perf_last_report = report
-        return report
-
-    def get_perf_current(self) -> Dict[str, float]:
-        report: Dict[str, float] = {}
-        for stage in self._PERF_STAGES:
-            series = self._perf_history.get(stage)
-            if not series:
-                report[stage] = 0.0
-                continue
-            report[stage] = float(float(series[-1]) * 1000.0)
         return report
 
     def _dsp_profile_add(self, task: Any, duration_s: float):
@@ -206,7 +214,6 @@ class EngineDiagnostics:
         start_ts = float(event.get("start_ts", 0.0) or 0.0)
         if start_ts > 0.0:
             self._geometry_eval_history.append(max(now_ts - start_ts, 0.0))
-            self._geometry_eval_last_frame = int(self.engine.current_frame)
 
     def _mark_render_start(self, scene=None):
         if not self._perf_enabled(scene):
@@ -303,36 +310,3 @@ class EngineDiagnostics:
             self._geometry_eval_history.clear()
             self._render_history.clear()
         return report
-
-    def get_runtime_diagnostics_current(self) -> Dict[str, float]:
-        now_ts = time.perf_counter()
-        preview_diag = dict(self.engine.preview._preview_monitor.current_snapshot())
-        with self._source_prefetch_lock:
-            source_prefetch_ms = float(self._source_prefetch_history[-1] * 1000.0) if self._source_prefetch_history else 0.0
-        geometry_ms = 0.0
-        # A pending evaluation that never completes (playback stopped) expires here;
-        # otherwise its age would be reported as a latency that grows forever.
-        self._prune_pending_geometry_events(now_ts)
-        if self._pending_geometry_events:
-            latest_pending_ts = max(
-                float(event.get("start_ts", 0.0) or 0.0)
-                for event in self._pending_geometry_events
-            )
-            if latest_pending_ts > 0.0:
-                geometry_ms = float(max(now_ts - latest_pending_ts, 0.0) * 1000.0)
-        elif self._geometry_eval_history:
-            current_frame = int(self.engine.current_frame)
-            last_frame = int(self._geometry_eval_last_frame)
-            if (current_frame - last_frame) <= int(max(self._CURRENT_LATENCY_SAMPLE_FRESHNESS_FRAMES, 0)):
-                geometry_ms = float(self._geometry_eval_history[-1] * 1000.0)
-        render_ms = 0.0
-        if self.engine._is_rendering_job() and float(self._render_start_ts or 0.0) > 0.0:
-            render_ms = float(max(now_ts - float(self._render_start_ts), 0.0) * 1000.0)
-        return {
-            "source_prefetch_ms": float(source_prefetch_ms),
-            "preview_branch_latency_ms": float(preview_diag.get("preview_branch_latency_ms", 0.0) or 0.0),
-            "preview_output_buffer_ms": float(preview_diag.get("preview_output_buffer_ms", 0.0) or 0.0),
-            "preview_callback_ms": float(preview_diag.get("preview_callback_ms", 0.0) or 0.0),
-            "blender_geometry_eval_ms": float(geometry_ms),
-            "blender_render_ms": float(render_ms),
-        }

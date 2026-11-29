@@ -255,14 +255,6 @@ class ACE_PT_unsatisfactory_config(bpy.types.Panel):
                 col.label(text=chunk)
 
 
-def _averaged_latency(metrics, key: str) -> float:
-    """The recent average of latency *key*; the current value before any was recorded, and 0 while stopped."""
-    if not metrics.get("has_data"):
-        return 0.0
-    average = usage.average(key)
-    return float(metrics[key]) if average is None else average
-
-
 def _draw_meter(layout, label: str, share: float, text: str) -> None:
     """A labelled read-only bar."""
     row = layout.split(factor=0.25)
@@ -271,7 +263,7 @@ def _draw_meter(layout, label: str, share: float, text: str) -> None:
 
 
 class ACE_PT_project_settings(bpy.types.Panel):
-    """Top-level engine status panel: latency against the frame budget, CPU and GPU load."""
+    """Top-level engine status panel: ACE's time per frame against the frame budget, CPU and GPU load."""
 
     bl_label = "Engine Status"
     bl_idname = "ACE_PT_project_settings"
@@ -293,7 +285,7 @@ class ACE_PT_project_settings(bpy.types.Panel):
         fps_base = float(getattr(render, "fps_base", 1.0) or 1.0)
         scene_fps = raw_fps / fps_base if fps_base > 0.0 else raw_fps
         budget_ms = 1000.0 / max(scene_fps, 1e-6)
-        latency_ms = _averaged_latency(latency_metrics, 'total_latency_ms')
+        latency_ms = float(latency_metrics['total_latency_ms'])
         _draw_meter(layout, "Latency", latency_ms / budget_ms, f"{latency_ms:.2f} ms")
         for key, label in (("cpu", "CPU"), ("gpu", "GPU")):
             value = usage.average(key)
@@ -318,9 +310,9 @@ class ACE_PT_sub_latency_measures(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         latency_metrics = _engine_latency_metrics(context)
-        layout.label(text=f"Source Input: {_averaged_latency(latency_metrics, 'input_total_ms'):.2f} ms")
-        layout.label(text=f"Audio Analysis: {_averaged_latency(latency_metrics, 'engine_total_ms'):.2f} ms")
-        layout.label(text=f"Blender Side: {_averaged_latency(latency_metrics, 'blender_total_ms'):.2f} ms")
+        layout.label(text=f"Source Input: {latency_metrics['input_total_ms']:.2f} ms")
+        layout.label(text=f"Audio Analysis: {latency_metrics['engine_total_ms']:.2f} ms")
+        layout.label(text=f"Blender Side: {latency_metrics['blender_total_ms']:.2f} ms")
 
 
 class ACE_PT_sub_engine_settings(bpy.types.Panel):

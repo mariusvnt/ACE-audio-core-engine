@@ -37,9 +37,6 @@ _UI_SYNC_TIMER_INTERVAL_IDLE = 0.5
 _UI_METADATA_PROBE_INTERVAL = 5.0
 
 
-_UI_LATENCY_UPDATE_INTERVAL_S = 1.0
-
-
 _ui_sync_last_ts = 0.0
 
 
@@ -56,12 +53,7 @@ _ui_timer_last_sync_ts = 0.0
 _ui_source_probe_last: dict[str, float] = {}
 
 
-_ui_latency_cache = {
-    "scene_key": 0,
-    "source_uid": "",
-    "ts": 0.0,
-    "metrics": None,
-}
+_last_latency_shown: tuple = ()
 
 
 _ui_tree_cache: dict = {
@@ -769,139 +761,30 @@ def _ui_has_pending_engine_changes(scene, tree) -> bool:
 
 
 def _engine_latency_metrics(context) -> dict[str, float | bool]:
-    """Collect and cache per-stage latency metrics for the active source."""
-    global _ui_latency_cache
-    scene = getattr(context, "scene", None)
-    engine = ACEAudioEngine.get_instance(scene)
-    scene_key = int(ACEAudioEngine._scene_key(scene))
-    now = time.monotonic()
-    _, active_source = utils._get_active_source(context)
-    source_uid = str(getattr(active_source, "stable_id", "") or getattr(active_source, "name", "") or "")
-    cached_metrics = _ui_latency_cache.get("metrics")
-    cached_scene_key = int(_ui_latency_cache.get("scene_key", 0) or 0)
-    cached_source_uid = str(_ui_latency_cache.get("source_uid", "") or "")
-    cached_ts = float(_ui_latency_cache.get("ts", 0.0) or 0.0)
-    if (
-        isinstance(cached_metrics, dict)
-        and cached_scene_key == scene_key
-        and cached_source_uid == source_uid
-        and (now - cached_ts) < _UI_LATENCY_UPDATE_INTERVAL_S
-    ):
-        return dict(cached_metrics)
+    """ACE's main-thread time per frame over the recent playback, and where it goes (ms).
+
+    The three parts add up to the total: source reads, attribute writes ("blender") and
+    the rest of the frame ("engine").
+    """
     metrics: dict[str, float | bool] = {
-        "source_ms": 0.0,
-        "dsp_ms": 0.0,
-        "preview_ms": 0.0,
-        "preview_branch_ms": 0.0,
-        "preview_output_buffer_ms": 0.0,
-        "preview_device_ms": 0.0,
-        "preview_prefetch_ms": 0.0,
-        "preview_active": False,
-        "proxy_write_ms": 0.0,
-        "file_buffer_ms": 0.0,
-        "geometry_ms": 0.0,
-        "geometry_effective_ms": 0.0,
-        "render_ms": 0.0,
-        "live_target_ms": 0.0,
         "input_total_ms": 0.0,
         "engine_total_ms": 0.0,
-        "preview_total_ms": 0.0,
         "blender_total_ms": 0.0,
         "total_latency_ms": 0.0,
         "has_data": False,
     }
-    if active_source is not None and getattr(active_source, "source_type", "") == 'LIVE':
-        metrics["live_target_ms"] = float(int(getattr(active_source, "live_latency_ms", 0) or 0))
+    engine = ACEAudioEngine.get_instance(getattr(context, "scene", None))
     # Latency describes playback: with the timeline stopped (and no render) there is none.
     if engine is None or not (engine._is_animation_playing() or engine._is_rendering_job()):
-        _ui_latency_cache = {
-            "scene_key": scene_key,
-            "source_uid": source_uid,
-            "ts": now,
-            "metrics": dict(metrics),
-        }
         return metrics
-
-    perf = engine.get_perf_current()
-    diag = engine.get_runtime_diagnostics_current()
-    metrics["source_ms"] = float(perf.get("source_read", 0.0) or 0.0)
-    metrics["dsp_ms"] = float(perf.get("dsp", 0.0) or 0.0)
-    metrics["preview_ms"] = float(perf.get("preview", 0.0) or 0.0)
-    metrics["preview_branch_ms"] = float(diag.get("preview_branch_latency_ms", 0.0) or 0.0)
-    metrics["preview_output_buffer_ms"] = float(diag.get("preview_output_buffer_ms", 0.0) or 0.0)
-    metrics["preview_device_ms"] = float(diag.get("preview_callback_ms", 0.0) or 0.0)
-    metrics["proxy_write_ms"] = float(perf.get("proxy_write", 0.0) or 0.0)
-    metrics["file_buffer_ms"] = float(diag.get("source_prefetch_ms", 0.0) or 0.0)
-    metrics["preview_active"] = bool(
-        float(metrics["preview_ms"]) > 0.0
-        or float(metrics["preview_branch_ms"]) > 0.0
-        or float(metrics["preview_output_buffer_ms"]) > 0.0
-        or float(metrics["preview_device_ms"]) > 0.0
-    )
-    metrics["preview_prefetch_ms"] = (
-        float(metrics["file_buffer_ms"])
-        if (bool(metrics["preview_active"]) and float(metrics["preview_output_buffer_ms"]) > 0.0)
-        else 0.0
-    )
-    metrics["geometry_ms"] = float(diag.get("blender_geometry_eval_ms", 0.0) or 0.0)
-    metrics["geometry_effective_ms"] = (
-        float(metrics["geometry_ms"])
-        if float(metrics["geometry_ms"]) > 0.0
-        else float(metrics["proxy_write_ms"])
-    )
-    metrics["render_ms"] = float(diag.get("blender_render_ms", 0.0) or 0.0)
-    measured_total_ms = (
-        float(metrics["source_ms"])
-        + float(metrics["dsp_ms"])
-        + float(metrics["preview_ms"])
-        + float(metrics["preview_branch_ms"])
-        + float(metrics["preview_output_buffer_ms"])
-        + float(metrics["preview_device_ms"])
-        + float(metrics["file_buffer_ms"])
-        + float(metrics["proxy_write_ms"])
-        + float(metrics["geometry_ms"])
-        + float(metrics["render_ms"])
-    )
-    metrics["has_data"] = bool(measured_total_ms > 0.0)
-    if not bool(metrics["has_data"]):
+    times = engine.diagnostics.get_frame_time_average()
+    if times is None:
         return metrics
-
-    metrics["input_total_ms"] = (
-        float(metrics["live_target_ms"])
-        + float(metrics["source_ms"])
-        + float(metrics["file_buffer_ms"])
-        - float(metrics["preview_prefetch_ms"])
-    )
-    metrics["engine_total_ms"] = (
-        float(metrics["dsp_ms"])
-    )
-    metrics["preview_total_ms"] = (
-        float(metrics["preview_branch_ms"])
-        + float(metrics["preview_ms"])
-        + float(metrics["preview_output_buffer_ms"])
-        + float(metrics["preview_prefetch_ms"])
-    )
-    metrics["blender_total_ms"] = (
-        float(metrics["proxy_write_ms"])
-        + float(metrics["geometry_ms"])
-        + float(metrics["render_ms"])
-    )
-    if float(metrics["geometry_ms"]) <= 0.0:
-        metrics["blender_total_ms"] = (
-            float(metrics["geometry_effective_ms"])
-            + float(metrics["render_ms"])
-        )
-    metrics["total_latency_ms"] = (
-        float(metrics["input_total_ms"])
-        + float(metrics["engine_total_ms"])
-        + float(metrics["blender_total_ms"])
-    )
-    _ui_latency_cache = {
-        "scene_key": scene_key,
-        "source_uid": source_uid,
-        "ts": now,
-        "metrics": dict(metrics),
-    }
+    metrics["input_total_ms"] = times["source_ms"]
+    metrics["blender_total_ms"] = times["write_ms"]
+    metrics["engine_total_ms"] = max(times["total_ms"] - times["source_ms"] - times["write_ms"], 0.0)
+    metrics["total_latency_ms"] = times["total_ms"]
+    metrics["has_data"] = True
     return metrics
 
 
@@ -929,6 +812,15 @@ _UI_CLICK_INTERVAL = 0.1
 
 
 _LATENCY_KEYS = ("total_latency_ms", "input_total_ms", "engine_total_ms", "blender_total_ms")
+
+
+def _latency_readout_changed(context) -> bool:
+    """True when a shown latency (to 0.1 ms) differs from the last call's."""
+    global _last_latency_shown
+    metrics = _engine_latency_metrics(context)
+    shown = tuple(round(float(metrics[key]) * 10.0) for key in _LATENCY_KEYS)
+    changed, _last_latency_shown = shown != _last_latency_shown, shown
+    return changed
 
 
 def _redraw_sidebars(context) -> None:
@@ -994,8 +886,8 @@ def _ui_sync_timer():
         t0 = time.perf_counter()
         _sync_ui_dummy_tree(context, force=key_changed)
         with utils.logged_errors("sync._ui_sync_timer#usage"):
-            latencies = _engine_latency_metrics(context)
-            if usage.sample(extra={key: float(latencies[key]) for key in _LATENCY_KEYS}):
+            latency_changed = _latency_readout_changed(context)
+            if usage.sample() or latency_changed:
                 _redraw_sidebars(context)
         with utils.logged_errors("sync._ui_sync_timer#driven"):
             _redraw_on_driven_split_change(context)
@@ -1014,18 +906,12 @@ def _ui_sync_timer():
 @persistent
 def _ui_load_post(_dummy):
     """Blender load_post handler: reset all UI state caches after a file load."""
-    global _ui_sync_last_ts, _ui_sync_last_key, _ui_timer_last_quick_key, _ui_timer_last_sync_ts, _ui_source_probe_last, _ui_latency_cache, _ui_tree_cache, _last_editor_active, _unlisted_active
+    global _ui_sync_last_ts, _ui_sync_last_key, _ui_timer_last_quick_key, _ui_timer_last_sync_ts, _ui_source_probe_last, _ui_tree_cache, _last_editor_active, _unlisted_active
     _ui_sync_last_ts = 0.0
     _ui_sync_last_key = ""
     _ui_timer_last_quick_key = ""
     _ui_timer_last_sync_ts = 0.0
     _ui_source_probe_last = {}
-    _ui_latency_cache = {
-        "scene_key": 0,
-        "source_uid": "",
-        "ts": 0.0,
-        "metrics": None,
-    }
     _ui_tree_cache = _empty_tree_cache()
     _collapsed_by_tree.clear()
     _expanded_sources.clear()
@@ -1034,16 +920,10 @@ def _ui_load_post(_dummy):
 
 
 def reset_state():
-    global _ui_timer_last_quick_key, _ui_timer_last_sync_ts, _ui_source_probe_last, _ui_latency_cache, _ui_tree_cache, _last_editor_active, _unlisted_active
+    global _ui_timer_last_quick_key, _ui_timer_last_sync_ts, _ui_source_probe_last, _ui_tree_cache, _last_editor_active, _unlisted_active
     _ui_timer_last_quick_key = ""
     _ui_timer_last_sync_ts = 0.0
     _ui_source_probe_last = {}
-    _ui_latency_cache = {
-        "scene_key": 0,
-        "source_uid": "",
-        "ts": 0.0,
-        "metrics": None,
-    }
     _ui_tree_cache = _empty_tree_cache()
     _collapsed_by_tree.clear()
     _last_editor_active = (0, "")

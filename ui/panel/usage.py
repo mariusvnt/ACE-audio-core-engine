@@ -1,4 +1,4 @@
-"""Engine Status meters, averaged over a short window: latency, whole-machine CPU and GPU load.
+"""Engine Status load meters, averaged over a short window: whole-machine CPU and GPU load.
 
 CPU: Windows and Linux. GPU: NVIDIA cards (NVML) and, on Linux, AMD cards. Elsewhere unknown.
 """
@@ -16,29 +16,26 @@ _WINDOW = 2.0  # seconds averaged, to keep the meters calm
 _last_sample = 0.0
 _last_cpu_times: tuple[float, float] | None = None  # (busy, total)
 _last_cpu = None
-_history: dict[str, deque] = {}  # key -> (time, value)
+_history: dict[str, deque] = {}  # "cpu" / "gpu" -> (time, value)
 _nvml = None
 _nvml_tried = False
 
 
 def average(key: str) -> float | None:
-    """Mean of the recent measures of *key* ("cpu", "gpu" as 0..1, latencies in ms)."""
+    """Mean of the recent measures of *key* ("cpu" or "gpu", as 0..1)."""
     samples = _history.get(key)
     return sum(value for _time, value in samples) / len(samples) if samples else None
 
 
-def sample(now: float | None = None, extra: dict[str, float] | None = None) -> bool:
-    """Measure again if the last measure is old enough; True when a shown value changed.
-
-    *extra* values (the latencies) are recorded with the machine's load.
-    """
+def sample(now: float | None = None) -> bool:
+    """Measure again if the last measure is old enough; True when a shown value changed."""
     global _last_sample
     now = time.monotonic() if now is None else now
     if now - _last_sample < _INTERVAL:
         return False
     _last_sample = now
     before = _shown()
-    measures = dict(extra or {})
+    measures: dict[str, float | None] = {}
     for key, read in (("cpu", _cpu_load), ("gpu", _gpu_load)):
         try:
             measures[key] = read()
@@ -56,7 +53,7 @@ def sample(now: float | None = None, extra: dict[str, float] | None = None) -> b
 
 def _shown() -> tuple:
     return tuple(
-        (key, None if average(key) is None else round(average(key) * (100.0 if key in ("cpu", "gpu") else 10.0)))
+        (key, None if average(key) is None else round(average(key) * 100.0))
         for key in sorted(_history)
     )
 

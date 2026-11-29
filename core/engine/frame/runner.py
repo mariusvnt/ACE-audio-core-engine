@@ -52,6 +52,7 @@ class FrameRunner(BlockSizing, GraphEvaluation):
     def execute_next_frame(self, scene, force: bool = False):
         """Evaluate all graphs for the current scene frame and write results to their sinks."""
         utils.assert_main_thread("execute_next_frame", job_thread_ok=True)
+        started = time.perf_counter()
         clock = self._start_frame(scene, force)
         if clock is None:
             return
@@ -71,7 +72,7 @@ class FrameRunner(BlockSizing, GraphEvaluation):
         finally:
             if ctx.geometry_proxy_names:
                 self.engine.diagnostics._mark_geometry_eval_pending(scene, proxy_names=ctx.geometry_proxy_names)
-            self.engine.diagnostics._perf_finalize_frame()
+            self.engine.diagnostics._perf_finalize_frame(time.perf_counter() - started)
 
     def _start_frame(self, scene, force):
         """Apply the frame guards and advance the clock; None means skip this frame."""

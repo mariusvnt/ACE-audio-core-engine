@@ -84,11 +84,6 @@ class _ACEPreviewFeeder:
             self._prefilled = False
         self._work_event.clear()
 
-    def buffered_frame_count(self) -> int:
-        """Return the total number of stereo frames currently held in the buffer."""
-        with self._lock:
-            return int(self._deque_frames)
-
     def notify_ring_low(self):
         """Wake the feeder when the hardware callback drained the ring."""
         self._work_event.set()

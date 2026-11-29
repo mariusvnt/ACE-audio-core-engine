@@ -1933,7 +1933,12 @@ def _check_source_node_outputs_tempo(addon_key, scene, engine):
         fps = scene.render.fps / scene.render.fps_base
         _assert(abs(downbeat() - (scene.frame_start / fps + 1.25)) < 1e-5, f"Source node Downbeat: {downbeat()}")
         # The sink layout keeps the tempo attributes: they belong to no sink.
+        engine.diagnostics._frame_times.clear()
         engine.execute_next_frame(scene, force=True)
+        # An evaluated frame is timed for Engine Status; its reads and writes fit in the whole.
+        times = engine.diagnostics.get_frame_time_average()
+        _assert(times is not None and times["total_ms"] >= times["source_ms"] + times["write_ms"] >= 0.0,
+                f"Frame time: {times}")
         proxy_attrs = bpy.data.objects[source.proxy_object_name].data.attributes
         _assert(proxy_attrs.get("ACE_bpm") is not None and proxy_attrs.get("ACE_beats_per_bar") is not None,
                 f"Tempo attributes pruned: {[a.name for a in proxy_attrs]}")
@@ -1965,12 +1970,12 @@ def _check_status_and_inputs(addon_key, scene):
         usage._history.clear()
         values = iter((0.2, 0.4, 0.9))
         usage._cpu_load, usage._gpu_load = lambda: next(values), lambda: None
-        usage.sample(2000.0, extra={"total_latency_ms": 2.0})
-        usage.sample(2000.5, extra={"total_latency_ms": 4.0})
-        _assert(abs(usage.average("cpu") - 0.3) < 1e-9 and usage.average("total_latency_ms") == 3.0, "Not averaged")
+        usage.sample(2000.0)
+        usage.sample(2000.5)
+        _assert(abs(usage.average("cpu") - 0.3) < 1e-9, "Not averaged")
         _assert(usage.average("gpu") is None, "An unmeasured GPU has a value")
-        usage.sample(2010.0, extra={"total_latency_ms": 6.0})  # the older measures have aged out
-        _assert(abs(usage.average("cpu") - 0.9) < 1e-9 and usage.average("total_latency_ms") == 6.0, "Window not applied")
+        usage.sample(2010.0)  # the older measures have aged out
+        _assert(abs(usage.average("cpu") - 0.9) < 1e-9, "Window not applied")
     finally:
         usage._cpu_load, usage._gpu_load = reads
 
@@ -1993,8 +1998,8 @@ def _check_status_and_inputs(addon_key, scene):
     _assert(len(bars) == 3 and bars[0] == "0.00 ms", f"Engine status bars while stopped: {bars}")
     _assert(sync._engine_latency_metrics(types.SimpleNamespace(scene=scene))["total_latency_ms"] == 0.0,
             "Latency measured while the timeline is stopped")
-    # During playback the meter shows the recent average.
-    bars = status_bars({"has_data": True, "total_latency_ms": 1.0})
+    # During playback the meter shows the measured frame time.
+    bars = status_bars({"has_data": True, "total_latency_ms": 6.0})
     _assert(len(bars) == 3 and bars[0] == "6.00 ms", f"Engine status bars during playback: {bars}")
     _assert(bpy.app.timers.is_registered(sync._ui_click_timer), "Click timer not registered")
     _assert(sync._UI_CLICK_INTERVAL <= 0.1, "Click timer too slow")
