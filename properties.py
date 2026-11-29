@@ -41,6 +41,7 @@ def _clear_tempo_detection_state(source_prop):
         "ace_tempo_detect_filepath",
         "ace_tempo_detect_mtime",
         "ace_tempo_detect_auto",
+        "ace_tempo_detected",
     )
     for key in stale_keys:
         with utils.logged_errors("properties._clear_tempo_detection_state"):
@@ -455,15 +456,6 @@ class ACEEngineSettings(bpy.types.PropertyGroup):
         name="High quality audio preview",
         description="Enable Numba acceleration for high quality time-domain preview filtering.",
         default=True,
-    )
-    ace_mute_strips_during_preview: bpy.props.BoolProperty(                                                                        # type: ignore
-        name="Mute Strips During Preview",
-        description=(
-            "While an Audio Preview node or a band linked to the Group Output plays, mute the sources' "
-            "Sequencer strips, so the band is heard alone. Renders always include the strips"
-        ),
-        default=True,
-        update=_on_engine_runtime_setting_change,
     )
     ace_preview_block_size: bpy.props.EnumProperty(                                                                                # type: ignore
         name="Preview Block",

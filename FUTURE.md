@@ -15,7 +15,7 @@ Open problems (they need a window, so they are checked by hand):
 - **A native bake started from its button** (a Bake node's, or Bake in the Physics properties) runs the frame handlers on the job's thread, with the interface locked: ACE writes there now, and its timers wait. To check: bake from the button a few times; no crash, and the baked frames hold what playback shows.
 - **A live session of 30 minutes** with a simulation zone: its memory with the simulation cache on and off, and that no frame is skipped.
 - **The Sequencer strip.** Headless runs check the strip, its muting, and an FFmpeg render with its sound. To check in a window:
-  - The Audio Inputs panel: Add to Sequencer, then the strip's name and channel, Remove from Sequencer; slide the strip in the Sequencer and Snap Back appears with the warning.
+  - Audio Inputs › Source Settings: Add to Sequencer turns into Remove from Sequencer; slide the strip in the Sequencer and Snap Back appears with the warning.
   - Play with an Audio Preview node on a band: the band is heard alone, and the strip plays again once the preview is removed.
   - The strip plays while the workspace's Sequencer editor shows another scene (the 5.x sequencer scene).
   - Under *Sync to Audio*, a heavy scene dropping frames: Transient and Loudness in LUFS follow playback without the stutter of a replay (background Blender can't play, so dropped frames are only unit-tested).

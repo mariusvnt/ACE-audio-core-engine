@@ -8,6 +8,7 @@ from ...vars import (
     node_is_native, node_role, value_outputs,
 )
 from ... import utils
+from .. import source_menu
 from ..frontend import remember_group_inputs
 from ..groups import GEOMETRY, find_template, legacy_name, new_template, tag_template
 from ..layout import arrange
@@ -78,6 +79,8 @@ class ACEDummyNodeFactory:
                 else:
                     ng = new_template(cat_key, type_key, GEOMETRY)
                     ACEDummyNodeFactory._build_group_content(ng, node_def, cat_key, type_key)
+
+        source_menu.refresh_groups()  # groups of an earlier version gain the dropdown
 
         with utils.logged_errors("factory.ACEDummyNodeFactory.ensure_node_groups_exist"):
             from ..dynamic_audio_operators import ACESplitterManager
@@ -221,8 +224,7 @@ class ACEDummyNodeFactory:
             obj_info.inputs['As Instance'].default_value = False
 
             # Link Input (Proxy Object) -> Object Info
-            proxy_sock_idx = len(inputs_def)
-            ng.links.new(input_node.outputs[proxy_sock_idx], obj_info.inputs[0])
+            ng.links.new(input_node.outputs["Proxy Object"], obj_info.inputs[0])
 
             bundle_node = ng.nodes.new('NodeCombineBundle')
             bundle_node.bundle_items.new('GEOMETRY', "Proxy Geometry")
@@ -367,6 +369,8 @@ class ACEDummyNodeFactory:
                     ng.links.new(reroute.outputs[0], output_node.inputs[i])
         arrange(ng)
         ng["ace_internals"] = INTERNALS_VERSION
+        if role == ROLE_SOURCE:
+            source_menu.ensure_group(ng)
 
 
 # Version of what the groups with real internals hold inside; a group built by another one is

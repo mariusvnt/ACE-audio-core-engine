@@ -239,14 +239,6 @@ def _find_active_node_tree(context, editor_context_only: bool = False):
     return fallback
 
 
-def _describe_node(cat: str, typ: str) -> str:
-    try:
-        return ACE_NODES[cat]["nodes"][typ]["description"]
-    except Exception as exc:
-        utils.note_swallowed("helpers._describe_node", exc)
-        return ""
-
-
 def _source_list_icon(source_prop) -> str:
     if source_prop is None:
         return "SPEAKER"

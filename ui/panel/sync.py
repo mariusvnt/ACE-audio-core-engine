@@ -21,6 +21,7 @@ from ...nodes.dynamic_audio_operators import is_automatic_count_label
 from .helpers import _find_active_node_tree, _find_tree_node_by_ace_id, _tree_pointer, _ui_is_blocked
 from .instances import compile_marker, compiled_tree_view
 from ...nodes.identity import node_id as ace_node_id, node_kind
+from ...nodes import source_menu
 from ...nodes.source_nodes import node_source_id
 
 
@@ -893,6 +894,8 @@ def _ui_sync_timer():
             _redraw_on_driven_split_change(context)
         with utils.logged_errors("sync._ui_sync_timer#sources"):
             _sync_source_rows(scene)
+        with utils.logged_errors("sync._ui_sync_timer#source_menus"):
+            source_menu.follow_sources(scene)  # a renamed source renames its item
         engine = ACEAudioEngine.get_instance(scene)
         if engine is not None:
             with utils.logged_errors("sync._ui_sync_timer#3"):
@@ -913,6 +916,7 @@ def _ui_load_post(_dummy):
     _ui_timer_last_sync_ts = 0.0
     _ui_source_probe_last = {}
     _ui_tree_cache = _empty_tree_cache()
+    source_menu.forget_followed()
     _collapsed_by_tree.clear()
     _expanded_sources.clear()
     _last_editor_active = (0, "")

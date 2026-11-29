@@ -200,6 +200,7 @@ class SourceProbes:
             source["ace_meter_user_override"] = False
             source["ace_downbeat_user_override"] = False
             source["ace_tempo_detect_status"] = "ready"
+            source["ace_tempo_detected"] = True  # the panel's button then reads Re-detect
             found_downbeat = f", first downbeat at {float(downbeat):.3f} s" if downbeat is not None else ""
             source["ace_tempo_detect_message"] = f"Detected {float(bpm):.2f} BPM / {int(beats_per_bar)} BPB{found_downbeat}"
             return True
@@ -225,7 +226,7 @@ class SourceProbes:
         filepath, mtime = target
         with utils.logged_errors("probes.SourceProbes.request_source_tempo_detection"):
             source["ace_tempo_detect_status"] = "pending"
-            source["ace_tempo_detect_message"] = "Analyzing source tempo in the background..."
+            source["ace_tempo_detect_message"] = "Detecting features..."
             source["ace_tempo_detect_filepath"] = str(filepath)
             source["ace_tempo_detect_mtime"] = float(mtime)
             source["ace_tempo_detect_auto"] = bool(automatic)

@@ -21,7 +21,9 @@ class NodeType(TypedDict):
     """format of a node type"""
     label: str
     icon: str
-    description: str
+    # {output name: text}, the text of a node with modes being {mode: text}; "" is the entry of a
+    # node without outputs. Shown by the Operators panel (node_description).
+    description: dict[str, str | dict[str, str]]
     role: str
     inputs: list[tuple[str, str]]
     outputs: list[tuple[str, str]]
@@ -57,11 +59,15 @@ ACE_NODES: dict[str, Category] = {
             "src": {
             "label": "Source",
             "icon": "",
-            "description": (
-                "Reference to an audio source, with its tempo: BPM, Beats per Bar, and the first "
-                "Downbeat in scene seconds (Scene Time's clock), so a beat's phase is "
-                "(Seconds - Downbeat) x BPM / 60."
-            ),
+            "description": {
+                "Audio": "The source's audio. Connect it to a node with an Audio input.",
+                "BPM": "The source's tempo, in beats per minute.",
+                "Beats per Bar": "The number of beats in one bar.",
+                "Downbeat": (
+                    "The time of the first downbeat, in scene seconds (Scene Time's clock). "
+                    "A beat's phase is (Seconds - Downbeat) x BPM / 60."
+                ),
+            },
             "role": ROLE_SOURCE,
             "inputs": [],
             "outputs": [
@@ -82,7 +88,7 @@ ACE_NODES: dict[str, Category] = {
             "preview_sink": {
             "label": "Audio Preview",
             "icon": "PLAY_SOUND",
-            "description": "Branch audio monitor sink used for in-editor preview playback.",
+            "description": {"": "No outputs. Connect audio to hear it while the timeline plays."},
             "role": ROLE_PREVIEW,
             "inputs": [('NodeSocketBundle', 'Audio')],
             "outputs": [],
@@ -100,7 +106,12 @@ ACE_NODES: dict[str, Category] = {
             "frequency_splitter": {
             "label": "Frequency Splitter",
             "icon": "",
-            "description": "Splits the incoming audio into multiple audios, each corresponding to a band of frequencies.",
+            "description": {
+                "Bands": (
+                    "One audio output per frequency band, from low to high. Connect a band to measure "
+                    "or preview only that range."
+                ),
+            },
             "role": ROLE_SPLITTER,
             "inputs": [('NodeSocketBundle', 'Audio')],
             "outputs": [('NodeSocketBundle', 'Audio'), ('NodeSocketBundle', 'Audio')], # template sockets, runtime variants are dynamic
@@ -108,11 +119,22 @@ ACE_NODES: dict[str, Category] = {
             "loudness": {
             "label": "Loudness",
             "icon": "DRIVER_DISTANCE",
-            "description": (
-                "Loudness in 0..1: 1 at 0 dB, 0 at -70 dB (silence) and below, linear in dB "
-                "in between. Method: RMS (signal energy), LUFS (perceived loudness, "
-                "averaged over Window) or Peak (highest sample)."
-            ),
+            "description": {
+                "Loudness": {
+                    "rms": (
+                        "The RMS level (signal energy) of each frame, from 0 (-70 dB and below) to "
+                        "1 (0 dB), linear in dB."
+                    ),
+                    "lufs": (
+                        "The perceived (K-weighted) loudness averaged over Window, from 0 (-70 LUFS and "
+                        "below) to 1 (0 LUFS), linear in LUFS."
+                    ),
+                    "peak": (
+                        "The highest K-weighted sample of each frame, from 0 (-70 dB and below) to "
+                        "1 (0 dB), linear in dB."
+                    ),
+                },
+            },
             "role": ROLE_MEASURE,
             "inputs": [
                 ('NodeSocketBundle', 'Audio'),
@@ -131,10 +153,16 @@ ACE_NODES: dict[str, Category] = {
             "stereo": {
             "label": "Stereo",
             "icon": "ORIENTATION_GIMBAL",
-            "description": (
-                "Where the sound is, whatever its volume. Balance: -1 left, 0 centre, 1 right. "
-                "Width: 0 mono, 1 side only. Behind a Frequency Splitter, within the band."
-            ),
+            "description": {
+                "Balance": (
+                    "The left-right position of the sound, independent of its volume: -1 left, 0 centre, "
+                    "1 right. After a Frequency Splitter, measured within the band."
+                ),
+                "Width": (
+                    "The stereo spread of the sound: 0 mono, 1 side only. After a Frequency Splitter, "
+                    "measured within the band."
+                ),
+            },
             "role": ROLE_MEASURE,
             "inputs": [('NodeSocketBundle', 'Audio')],
             "outputs": [('NodeSocketFloat', 'Balance'), ('NodeSocketFloat', 'Width')],
@@ -142,10 +170,13 @@ ACE_NODES: dict[str, Category] = {
             "brightness": {
             "label": "Brightness",
             "icon": "SEQ_HISTOGRAM",
-            "description": (
-                "Where the energy of the frame sits, from dark to bright (its spectral centroid), in 0..1: "
-                "0 at 20 Hz and below, 1 at 20 kHz, on a log scale. Behind a Frequency Splitter, within the band."
-            ),
+            "description": {
+                "Brightness": (
+                    "Where the energy of the frame sits, from dark to bright (its spectral centroid): "
+                    "0 at 20 Hz and below, 1 at 20 kHz, on a log scale. After a Frequency Splitter, "
+                    "measured within the band."
+                ),
+            },
             "role": ROLE_MEASURE,
             "inputs": [('NodeSocketBundle', 'Audio')],
             "outputs": [('NodeSocketFloat', 'Brightness')],
@@ -153,10 +184,12 @@ ACE_NODES: dict[str, Category] = {
             "pitch": {
             "label": "Pitch",
             "icon": "",
-            "description": (
-                "The pitch of the frame's root note, in 0..1: 0 at 20 Hz or with no pitch, 1 at 5 kHz, "
-                "on a log scale, so equal musical intervals are equal steps."
-            ),
+            "description": {
+                "Pitch": (
+                    "The pitch of the frame's root note: 0 at 20 Hz or with no pitch, 1 at 5 kHz, on a "
+                    "log scale, so equal musical intervals are equal steps."
+                ),
+            },
             "role": ROLE_MEASURE,
             "inputs": [('NodeSocketBundle', 'Audio')],
             "outputs": [('NodeSocketFloat', 'Pitch')],
@@ -164,7 +197,7 @@ ACE_NODES: dict[str, Category] = {
             "transient": {
             "label": "Transient",
             "icon": "",
-            "description": "Sharp attacks in the audio (0 = smooth, 1 = sharp transient).",
+            "description": {"Transient": "The strength of sharp attacks: 0 smooth or silent, 1 a sharp transient."},
             "role": ROLE_MEASURE,
             "inputs": [('NodeSocketBundle', 'Audio')],
             "outputs": [('NodeSocketFloat', 'Transient')],
@@ -183,11 +216,18 @@ ACE_NODES: dict[str, Category] = {
             "envelope": {
             "label": "Envelope",
             "icon": "",
-            "description": (
-                "Its input, smoothed, with times in seconds. Follow: rises with Attack, stays at its "
-                "peak for Hold, falls with Release. Spring: follows like a weight on a spring, Speed "
-                "setting how fast and Bounce how much it overshoots."
-            ),
+            "description": {
+                "Envelope": {
+                    "Follow": (
+                        "The input, smoothed: it rises over Attack, holds its peak for Hold, then falls "
+                        "over Release."
+                    ),
+                    "Spring": (
+                        "The input, followed like a weight on a spring: Speed sets how fast it follows, "
+                        "Bounce how much it overshoots."
+                    ),
+                },
+            },
             "role": ROLE_CONTROLLER,
             "native": True,
             "inputs": [
@@ -209,10 +249,12 @@ ACE_NODES: dict[str, Category] = {
             "running_total": {
             "label": "Running Total",
             "icon": "",
-            "description": (
-                "Its input summed over time (value x seconds). With a Leak Time it drifts back toward 0 "
-                "when the input goes quiet; at 0 it never leaks. Reset sets it back to 0."
-            ),
+            "description": {
+                "Total": (
+                    "The input summed over time (value x seconds). With a Leak Time above 0, the total "
+                    "decays toward 0; at 0 it never leaks. Reset sets it to 0."
+                ),
+            },
             "role": ROLE_CONTROLLER,
             "native": True,
             "inputs": [
@@ -225,11 +267,14 @@ ACE_NODES: dict[str, Category] = {
             "gate": {
             "label": "Gate",
             "icon": "",
-            "description": (
-                "Turns a value into events. Open: from the input crossing Threshold until it falls below "
-                "Re-arm Level. Hit: only on the frame it opens. Count: the hits so far, set back to 0 by "
-                "Reset. No new Hit sooner than Min Interval: a crossing within it is ignored."
-            ),
+            "description": {
+                "Open": "True from the input crossing Threshold until it falls below Re-arm Level.",
+                "Hit": (
+                    "True only on the frame the gate opens. A crossing sooner than Min Interval after "
+                    "the last Hit is ignored."
+                ),
+                "Count": "The number of Hits so far. Reset sets it to 0.",
+            },
             "role": ROLE_CONTROLLER,
             "native": True,
             "inputs": [
@@ -317,6 +362,24 @@ LOUDNESS_FLOOR_DB = -70.0
 def node_modes(category: str, node_type: str) -> list[tuple[str, str, str]]:
     """Return the (id, label, description) modes of a node type, or [] if it has none."""
     return [tuple(m) for m in (node_def(category, node_type).get("modes") or [])]  # type: ignore[misc]
+
+
+def node_description(category: str, node_type: str, mode: str | None = None) -> list[str]:
+    """One paragraph per output, as the node computes it in *mode*.
+
+    *mode* is a mode id, or a mode menu's item. An unknown or missing one (a linked menu, any of
+    whose items may come) gives every mode's text, each named.
+    """
+    labels = {mode_id: label for mode_id, label, _desc in node_modes(category, node_type)}
+    lines: list[str] = []
+    for output, text in dict(node_def(category, node_type).get("description", {}) or {}).items():
+        if not isinstance(text, dict):
+            lines.append(f"{output}: {text}" if output else str(text))
+        elif mode in text:
+            lines.append(f"{output}: {text[mode]}")
+        else:
+            lines.extend(f"{output} ({labels.get(key, key)}): {value}" for key, value in text.items())
+    return lines
 
 
 def resolve_node_mode(category: str, node_type: str, raw_mode=None) -> str:

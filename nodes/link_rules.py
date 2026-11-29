@@ -15,7 +15,7 @@ links are marked again after every compile and every tree update.
 from dataclasses import dataclass
 
 from .. import utils
-from ..vars import ROLE_SPLITTER, node_role
+from ..vars import ROLE_SOURCE, ROLE_SPLITTER, node_role
 from .identity import is_ace_group, node_kind, tree_key
 
 
@@ -92,6 +92,9 @@ def judge_input(node, category: str, node_type: str, index: int, sock, data_type
         if origin is not None and str(getattr(origin, "type", "") or "") == "GROUP_INPUT":
             return "ok", None
         return ignored(f"{name} comes from {_label(origin)}: ACE reads the source from the node itself or from the group's input.")
+    if name == "Source" and role == ROLE_SOURCE:
+        return ignored("The Source dropdown is chosen on the node. In Geometry Nodes, link Proxy Object to choose "
+                       "the source in each use of a group.")
     if "Bundle" in str(data_type or ""):
         if _passes_audio(origin):
             return "ok", None

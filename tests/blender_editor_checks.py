@@ -381,8 +381,199 @@ def check_templates_built_after_enable(addon_key):
     print("[ACE smoke] the templates are built once the add-on is enabled")
 
 
+def check_source_dropdown(addon_key, scene, engine, src):
+    """A Source node's dropdown lists the sources, follows the node's source and changes it when picked."""
+    menu = _mod(addon_key, "nodes.source_menu")
+    source_nodes = _mod(addon_key, "nodes.source_nodes")
+    definitions = _mod(addon_key, "nodes.definitions")
+    groups = _mod(addon_key, "nodes.groups")
+    ace = scene.audiocore
+
+    def index_of(uid):
+        return next(i for i, s in enumerate(ace.audio_sources) if s.stable_id == uid)
+
+    first = src.stable_id
+    ace.active_audio_source_index = index_of(first)
+    bpy.ops.audiocore.add_audio_source()
+    second = ace.audio_sources[ace.active_audio_source_index].stable_id
+    ace.audio_sources[index_of(second)].name = "Dropdown Second"
+    ace.active_audio_source_index = index_of(first)
+    obj, gn_tree = _new_gn_tree(scene, "ACE_Smoke_Dropdown")
+    material = bpy.data.materials.new("ACE_Smoke_Dropdown_Mat")
+    obj.data.materials.append(material)
+
+    def name_of(uid):
+        return ace.audio_sources[index_of(uid)].name
+
+    def shown(node):
+        return node.inputs["Source"].default_value
+
+    def pick(node, item):
+        node.inputs["Source"].default_value = item
+        bpy.context.view_layer.update()  # the depsgraph handler applies the pick
+
+    try:
+        for tree in (gn_tree, material.node_tree):
+            kind = tree.bl_idname
+            source = _add_ace_node(addon_key, tree, "input", "src", "Source")
+            loud = _add_ace_node(addon_key, tree, "audio", "loudness", "Loudness")
+            tree.links.new(source.outputs["Audio"], loud.inputs["Audio"])
+            bpy.context.view_layer.update()
+            sock = source.inputs["Source"]
+            _assert(sock.type == "MENU" and not sock.hide and not sock.is_inactive, f"{kind}: dropdown greyed or hidden")
+            _assert(shown(source) == name_of(first), f"{kind}: dropdown shows {shown(source)!r}")
+
+            pick(source, "Dropdown Second")
+            _assert(source_nodes.node_source_id(source) == second, f"{kind}: the pick did not change the source")
+            _assert(shown(source) == "Dropdown Second", f"{kind}: dropdown lost the pick: {shown(source)!r}")
+            _assert(source.outputs["Audio"].is_linked and loud.inputs["Audio"].is_linked, f"{kind}: the pick dropped links")
+            engine.compiler.compile_scene_frontends(scene)
+            _assert(source_nodes.node_source_id(source) == second, f"{kind}: a compile undid the pick")
+
+            source_nodes.set_node_source(source, ace.audio_sources[index_of(first)], scene)  # the panel
+            _assert(shown(source) == name_of(first), f"{kind}: the dropdown did not follow: {shown(source)!r}")
+            bpy.context.view_layer.update()
+            _assert(source_nodes.node_source_id(source) == first, f"{kind}: an old pick came back")
+
+            pick(source, menu.NONE_LABEL)
+            _assert(source_nodes.node_source_id(source) == "", f"{kind}: None kept a source")
+            pick(source, "Dropdown Second")
+            _assert(source_nodes.node_source_id(source) == second, f"{kind}: no pick after None")
+
+            # A rename renames the item: the node keeps it, and its tree reads as unchanged.
+            before = definitions.tree_content_signature(tree)
+            ace.audio_sources[index_of(second)].name = "Dropdown Renamed"
+            menu.follow_sources(scene)
+            _assert(shown(source) == "Dropdown Renamed", f"{kind}: item not renamed: {shown(source)!r}")
+            _assert(source_nodes.node_source_id(source) == second, f"{kind}: the rename changed the source")
+            _assert(definitions.tree_content_signature(tree) == before, f"{kind}: a rename reads as an edit")
+            ace.audio_sources[index_of(second)].name = "Dropdown Second"
+            menu.follow_sources(scene)
+
+        source = next(n for n in gn_tree.nodes if n.label and n.inputs.get("Proxy Object") is not None)
+        # The Proxy Object field is the binding itself: the dropdown follows it.
+        source.inputs["Proxy Object"].default_value = bpy.data.objects[ace.audio_sources[index_of(first)].proxy_object_name]
+        bpy.context.view_layer.update()
+        _assert(shown(source) == name_of(first), f"Dropdown after the Proxy Object field: {shown(source)!r}")
+
+        # A Source group saved by an earlier version gains the dropdown, its nodes' links kept.
+        template = groups.find_template("input", "src", "GeometryNodeTree")
+        template.nodes.remove(template.nodes[menu.SWITCH_NAME])
+        template.interface.remove(template.interface.items_tree["Source"])
+        _assert(source.inputs.get("Source") is None, "The dropdown socket stayed")
+        menu.sync_all(scene)
+        bpy.context.view_layer.update()
+        _assert(shown(source) == name_of(first) and source_nodes.node_source_id(source) == first,
+                f"Upgraded group: {shown(source)!r}, {source_nodes.node_source_id(source)!r}")
+        _assert(source.outputs["Audio"].is_linked, "The upgrade dropped a link")
+        _assert([s.name for s in source.inputs if s.name][:2] == ["Source", "Proxy Object"], "Dropdown is not first")
+
+        # A linked Proxy Object chooses the source: the dropdown is hidden.
+        gn_tree.interface.new_socket("Proxy", in_out="INPUT", socket_type="NodeSocketObject")
+        group_in = next(n for n in gn_tree.nodes if n.type == "GROUP_INPUT")
+        gn_tree.links.new(group_in.outputs["Proxy"], source.inputs["Proxy Object"])
+        bpy.context.view_layer.update()
+        _assert(source.inputs["Source"].hide, "The dropdown shows beside a linked Proxy Object")
+        gn_tree.links.remove(source.inputs["Proxy Object"].links[0])
+        bpy.context.view_layer.update()
+        _assert(not source.inputs["Source"].hide, "The dropdown stayed hidden")
+
+        # A link into the dropdown is ignored, with the reason; the node keeps its source.
+        gn_tree.interface.new_socket("Menu", in_out="INPUT", socket_type="NodeSocketMenu")
+        before = source_nodes.node_source_id(source)
+        gn_tree.links.new(group_in.outputs["Menu"], source.inputs["Source"])
+        bpy.context.view_layer.update()
+        engine.compiler.compile_scene_frontends(scene)
+        reasons = [item.reason for item in definitions.definition(gn_tree).ignored if item.input_name == "Source"]
+        _assert(len(reasons) == 1 and "dropdown" in reasons[0], f"Linked dropdown: {reasons}")
+        _assert(source_nodes.node_source_id(source) == before, "A linked dropdown changed the source")
+        gn_tree.links.remove(source.inputs["Source"].links[0])
+        bpy.context.view_layer.update()
+
+        # A removed source leaves its nodes on None.
+        pick(source, "Dropdown Second")
+        ace.active_audio_source_index = index_of(second)
+        bpy.ops.audiocore.remove_audio_source()
+        bpy.context.view_layer.update()
+        _assert(shown(source) == menu.NONE_LABEL and source_nodes.node_source_id(source) == "",
+                f"After removing the source: {shown(source)!r}")
+        _assert("Dropdown Second" not in [i.name for i in template.nodes[menu.SWITCH_NAME].enum_items],
+                "The removed source is still listed")
+    finally:
+        if any(s.stable_id == second for s in ace.audio_sources):
+            ace.active_audio_source_index = index_of(second)
+            bpy.ops.audiocore.remove_audio_source()
+        ace.active_audio_source_index = index_of(first)
+        bpy.data.objects.remove(obj, do_unlink=True)
+        bpy.data.materials.remove(material)
+        bpy.data.node_groups.remove(gn_tree)
+        engine.compiler.compile_scene_frontends(scene)
+    print("[ACE smoke] a Source node's dropdown chooses and follows its source in both editors")
+
+
+class _TextLayout:
+    """Stand-in UILayout that keeps the texts of operators and labels."""
+
+    def __init__(self, seen):
+        self.seen = seen
+        self.enabled, self.alert = True, False
+
+    def row(self, **_kw):
+        return _TextLayout(self.seen)
+
+    def operator(self, _idname, text="", **_kw):
+        self.seen.append(text)
+
+    def label(self, text="", **_kw):
+        self.seen.append(text)
+
+    def prop(self, *_args, **_kw):
+        pass
+
+
+def check_detect_button_text(addon_key, scene, src):
+    """Detect Features reads Re-detect Features once the file was detected, a new file starting over."""
+    panels = _mod(addon_key, "ui.panel.panels")
+    source = next(s for s in scene.audiocore.audio_sources if s.stable_id == src.stable_id)
+    probes = _mod(addon_key, "core.engine.probes")
+    keys = ("ace_tempo_detected", "ace_tempo_detect_status")
+    kept = {key: source[key] for key in keys if key in source}
+
+    def drawn():
+        seen: list = []
+        panels.property_column, original = (lambda layout: layout), panels.property_column
+        try:
+            panels._draw_source_tempo(_TextLayout(seen), source)
+        finally:
+            panels.property_column = original
+        return seen
+
+    try:
+        for key in keys:
+            if key in source:
+                del source[key]
+        _assert("Detect Features" in drawn(), f"Before any detection: {drawn()}")
+        probe = next(cls for cls in vars(probes).values()
+                     if isinstance(cls, type) and "_apply_tempo_detection_to_source" in vars(cls))
+        bpm, bpb, downbeat = source.bpm, source.beats_per_bar, source.downbeat
+        probe._apply_tempo_detection_to_source(None, source, {"bpm": bpm, "beats_per_bar": bpb, "downbeat_s": downbeat})
+        _assert("Re-detect Features" in drawn(), f"After a detection: {drawn()}")
+        source["ace_tempo_detect_status"] = "pending"
+        texts = drawn()
+        _assert("Re-detect Features" in texts and "Detecting features..." in texts, f"While detecting again: {texts}")
+    finally:
+        for key in keys:
+            if key in source:
+                del source[key]
+        for key, value in kept.items():
+            source[key] = value
+    print("[ACE smoke] the detect button reads Re-detect Features after a detection")
+
+
 def run_all(addon_key, scene, engine, src):
     check_templates_built_after_enable(addon_key)
+    check_source_dropdown(addon_key, scene, engine, src)
+    check_detect_button_text(addon_key, scene, src)
     check_template_names(addon_key)
     check_search_added_nodes_are_placed(addon_key, scene, engine, src)
     check_inputs_in_use(addon_key, scene)

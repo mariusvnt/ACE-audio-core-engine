@@ -28,6 +28,7 @@ def _plain(value):
 
 def record(tree) -> None:
     """Note the selected ACE nodes of *tree*, and the links between selected nodes."""
+    from ..nodes.source_menu import is_menu_socket
     from ..nodes.source_nodes import node_source_id
 
     nodes, names = [], set()
@@ -42,6 +43,8 @@ def record(tree) -> None:
         for sock in node.inputs:
             if sock.is_linked or not hasattr(sock, "default_value") or sock.type in {"OBJECT", "STRING"}:
                 continue
+            if is_menu_socket(node, sock):
+                continue  # a Source's source is noted below
             with utils.logged_errors("clipboard.record#value"):
                 values[sock.name] = _plain(sock.default_value)
         nodes.append({

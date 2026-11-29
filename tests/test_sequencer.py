@@ -63,7 +63,6 @@ def _scene(sound_length=48):
             image_settings=types.SimpleNamespace(media_type="VIDEO", file_format="FFMPEG"),
             ffmpeg=types.SimpleNamespace(audio_codec="AAC"),
         ),
-        audiocore=types.SimpleNamespace(engine_settings=types.SimpleNamespace(ace_mute_strips_during_preview=True)),
     )
 
     def create():
@@ -141,16 +140,13 @@ class TestSequencer(unittest.TestCase):
         self.assertNotIn("ace_muted", ace_strip)
         self.assertTrue(user_muted.mute)
 
-    def test_no_mute_in_a_render_or_with_the_setting_off(self):
+    def test_no_mute_in_a_render(self):
         scene = _scene()
         strip = sequencer.add_strip(scene, _source("a"))
         sequencer.apply_preview_mute(scene, _engine(previewing=True))
         rendering = _engine(previewing=True)
         rendering.render_active = True
         sequencer.apply_preview_mute(scene, rendering)
-        self.assertFalse(strip.mute)
-        scene.audiocore.engine_settings.ace_mute_strips_during_preview = False
-        sequencer.apply_preview_mute(scene, _engine(previewing=True))
         self.assertFalse(strip.mute)
 
     def test_misalignment_ignores_trims_and_snap_back_fixes_a_slide(self):

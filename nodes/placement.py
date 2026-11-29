@@ -6,7 +6,7 @@ when their tree next changes:
 
 - a Frequency Splitter gets the variant of its band count (the default count when new);
 - a shader Source reads the active source through that source's own group; a Geometry Nodes
-  Source with no proxy reads the active source;
+  Source with no proxy reads the active source; either one's dropdown shows it;
 - the node gets its label (its mode's, for a node with modes), its mode, and its preview flag;
 - the inputs its mode doesn't use are hidden (``sync_mode_sockets``).
 
@@ -99,6 +99,9 @@ def place_node(node, category: str, node_type: str, scene, source=None) -> None:
         fed = proxy_socket is not None and proxy_socket.is_linked  # a group's input chooses its source
         if source is not None and not fed and not node_source_id(node):
             set_node_source(node, source, scene)
+        from .source_menu import show_source
+
+        show_source(node)
     sync_mode_sockets(node, category, node_type)
     node[PLACED_KEY] = True
 

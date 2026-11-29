@@ -16,6 +16,7 @@ import json
 import bpy  # type: ignore
 from ...vars import ACE_NODES, SOURCE_KIND, apply_socket_ranges, node_def as registry_node_def
 from ... import utils
+from .. import source_menu
 from ..frontend import remember_group_inputs
 from ..groups import SHADER, find_template, is_template, legacy_name, new_template, tag_template
 from ..identity import KIND_KEY, SINK_NAMES_KEY, SOURCE_ID_KEY, group_kind, node_value_outputs, source_tempo_props
@@ -221,6 +222,8 @@ class ACEShaderNodeFactory(ShaderGroupInterface):
             ng.links.new(value, out_socks[out_idx])
         arrange(ng)
         ng["ace_internals"] = SHADER_INTERNALS_VERSION
+        if (category, node_type) == SOURCE_KIND:
+            source_menu.ensure_group(ng)
 
     @classmethod
     def ensure_sink_group(cls, category: str, node_type: str, names: list[str]):
@@ -334,6 +337,7 @@ class ACEShaderNodeFactory(ShaderGroupInterface):
             if ng.library is not None:
                 continue
             cls._refresh_group(ng, *group_kind(ng))
+        source_menu.refresh_groups()  # groups of an earlier version gain the dropdown
         with utils.logged_errors("factory.ACEShaderNodeFactory.ensure_node_groups_exist#2"):
             from ..dynamic_audio_operators import ACESplitterManager
 

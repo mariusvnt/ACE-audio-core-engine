@@ -289,11 +289,21 @@ Nothing ACE needs to tell nodes apart is stored on them.
   Attribute ID values, proxy references and the node's place in the editor.
 - **Node kind** comes from the group's `ace_kind`, or from its name for a
   group without one (a splitter variant of an older file).
-- **Sources** are chosen by the user on the Source node. The add menu and the
-  node's source menu in the sidebar set its Proxy Object (Geometry Nodes) or
-  its source group `.ACE_SHADER_source_<uid>` (shaders). A proxy carries
-  `["ace_source_id"]`: ACE maps the proxy to its source and never writes the
-  node.
+- **Sources** are chosen by the user on the Source node. The add menu, the
+  node's *Source* dropdown and the source menu in the sidebar set its Proxy
+  Object (Geometry Nodes) or its source group `.ACE_SHADER_source_<uid>`
+  (shaders). A proxy carries `["ace_source_id"]`: ACE maps the proxy to its
+  source, and a compile never changes a node's source on its own.
+- **Source dropdown** (`nodes/source_menu.py`). Every Source group has a Menu
+  input fed to a Menu Switch with one item per source of the file; the items
+  add 0, so the dropdown computes nothing and no reader uses it (it is left
+  out of definitions, signals and content signatures, so renaming a source is
+  not an edit). ACE keeps it and the binding the same: a pick (a new item
+  while the node's source and the switch are unchanged, noted in
+  `node["ace_menu_synced"]`) sets the node's source, "None" clears it, and
+  any other change of source sets the dropdown. A linked Proxy Object hides
+  it; a link into it is ignored. Items follow the sources (added, removed,
+  renamed) and keep their identity, so nodes keep their choice.
 - **Sink names** belong to the user's tree. The add menu writes
   `ACE_<metric>_<6 hex>` once. A compile writes nothing into user trees, with
   one exception: a name that two nodes claim (after Shift+D, a copied
@@ -424,12 +434,13 @@ covered by local DSP.
   gives them. While the tree has edits not compiled yet, the list reads the
   tree itself, so it follows edits even with auto-compile off. Controllers
   aren't in the engine's model: they are listed from the tree, under the ACE
-  node they read through any other nodes, with their inputs and description
-  when selected. An ACE node with no row (it reads no source) selected in the
+  node they read through any other nodes, with their inputs when selected. The
+  *Description* sub-panel says what each output of the selected node gives in
+  its current mode (`vars.node_description`). An ACE node with no row (it reads no source) selected in the
   Node Editor shows in the panel until a row is selected. *Audio Inputs* and a selected node's sink conflicts read
   only the compiled model (`ui/panel/instances.py`).
 - **Sequencer strip** (`core/sequencer.py`). *Add to Sequencer* in Audio
-  Inputs adds a file source's sound strip at `frame_start`, where ACE reads
+  Inputs › *Source Settings* adds a file source's sound strip at `frame_start`, where ACE reads
   the file's sample 0, on the lowest channel free over its length (Blender
   lets a script stack strips, so ACE picks the channel). The strip carries
   `["ace_source_id"]`, and ACE finds it by that tag only. A new file path
@@ -444,8 +455,7 @@ covered by local DSP.
   no Group Output passthrough preview. While a preview plays through ACE's
   monitor (`preview_task_ids`), ACE mutes its strips and flags each one it
   muted (`["ace_muted"]`), unmutes only those, never mutes in a render (a
-  muted strip renders silent), and unmutes them all when disabled; *Mute
-  Strips During Preview* in Engine Settings turns it off. Which sources have
+  muted strip renders silent), and unmutes them all when disabled. Which sources have
   a strip is compared on every depsgraph update of the scene: a strip
   deleted or copied in the Sequencer recompiles, ACE's own mute writes don't.
 - **Shared memory.** Completed jobs are drained on a timer only while playback
@@ -491,7 +501,8 @@ covered by local DSP.
     equal musical intervals are equal steps; 0 when there is no pitch.
 - **Tempo.** A file source's tempo is detected on its own when the source gets
   a file or the file changes on disk, unless the user typed a BPM, Beats per
-  Bar or Downbeat; *Detect Features* replaces typed values. One background thread
+  Bar or Downbeat; *Detect Features* (*Re-detect Features* once the file was
+  detected) replaces typed values. One background thread
   (`TempoService` in `core/tasks/tempo.py`) builds an onset envelope (10 ms
   steps, log-compressed spectral flux) over up to 10 minutes, estimates the
   tempo and meter on its first 15 s, then fits the beat grid over all of it:

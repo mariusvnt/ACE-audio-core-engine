@@ -7,6 +7,7 @@ from bpy_extras.io_utils import ImportHelper                                    
 from ..core.id_management import ACEIdManager
 from ..nodes.dynamic_audio_operators import ACESplitterManager
 from ..nodes.split_freqs import sort_all_split_freqs, sort_split_freqs
+from ..nodes import source_menu
 from ..nodes.source_nodes import set_node_source
 from ..nodes.identity import find_node, node_id as ace_node_id, parsed_node
 from ..nodes.modes import apply_node_mode
@@ -102,6 +103,8 @@ def _refresh_source_list(scene) -> None:
     from .panel.sync import _sync_source_rows
     with utils.logged_errors("n_panel_operators._refresh_source_list"):
         _sync_source_rows(scene)
+    with utils.logged_errors("n_panel_operators._refresh_source_list#menus"):
+        source_menu.sync_all(scene)  # the Source nodes' dropdowns list the sources
 
 
 class ACE_OT_reset_audio_engine(bpy.types.Operator):

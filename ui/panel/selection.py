@@ -5,12 +5,16 @@ from ...nodes.identity import node_id as ace_node_id, parsed_node
 from ...nodes.source_nodes import node_source_id
 from ...core.engine.engine import ACEAudioEngine
 from ... import utils
-from ...vars import ACE_NODES, PREVIEW_KIND, SOURCE_KIND, SPLITTER_KIND, node_is_native, node_modes, resolve_node_mode
+from ...vars import (
+    ACE_NODES, PREVIEW_KIND, SOURCE_KIND, SPLITTER_KIND, mode_menu, node_description, node_is_native, node_modes,
+    resolve_node_mode,
+)
 from .splitter import _splitter_display_bounds, splitter_band_widths
 from ...nodes.split_freqs import split_freq_states
-from .helpers import _describe_node, _find_active_node_tree, _find_tree_node_by_ace_id, property_column, property_split_row
+from .helpers import _find_active_node_tree, _find_tree_node_by_ace_id, property_column, property_split_row
 from .sync import _resolve_ui_list_selected_node, is_setting_active_row, note_editor_active, reveal_operator, is_setting_source_row, source_for_row
 from ...nodes.modes import automatic_node_label
+from ...nodes.placement import menu_mode
 
 
 def _resolve_capture_node(context):
@@ -241,17 +245,17 @@ def _selected_node_has_operator_settings(context) -> bool:
     return bool(node and _parsed_node_has_operator_settings(parsed))
 
 
-def _selected_node_description(context) -> str:
+def _selected_node_description(context) -> list[str]:
+    """What each output of the selected operator gives, in its current mode."""
     node, parsed = _resolve_ui_list_selected_node(context)
     if node is None or not parsed:
-        return ""
+        return []
     category, node_type = str(parsed.get("category", "")), str(parsed.get("type", ""))
-    text = _describe_node(category, node_type)
-    mode = resolve_node_mode(category, node_type, node.get("ace_mode"))
-    for mode_id, label, desc in node_modes(category, node_type):
-        if mode_id == mode:
-            text = f"{text} {label}: {desc}"
-    return text.strip()
+    if mode_menu(category, node_type):
+        mode = menu_mode(node, category, node_type)
+    else:
+        mode = resolve_node_mode(category, node_type, node.get("ace_mode"))
+    return node_description(category, node_type, mode)
 
 
 def _draw_selected_operator(layout, context) -> None:

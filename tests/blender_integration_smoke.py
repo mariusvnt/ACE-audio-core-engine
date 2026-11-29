@@ -2338,9 +2338,16 @@ def _check_panels_draw(addon_key, scene):
         def props(panel_name):
             return {value for kind, value in drawn[panel_name] if kind == "prop"}
 
-        _assert({"source_type", "bpm", "beats_per_bar", "downbeat"} <= props("ACE_PT_audio_sources"),
-                f"Tempo fields in Audio Inputs: {props('ACE_PT_audio_sources')}")
-        _assert(("operator", "audiocore.detect_source_tempo_meter") in drawn["ACE_PT_audio_sources"], "No Detect Features")
+        # Audio Inputs holds what the source reads; its other settings are in Source Settings.
+        read_fields = {"source_type", "filepath", "live_transport", "live_udp_port", "live_udp_channels",
+                       "live_udp_sample_rate", "live_device_selector"}
+        _assert("source_type" in props("ACE_PT_audio_sources") and props("ACE_PT_audio_sources") <= read_fields,
+                f"Audio Inputs fields: {props('ACE_PT_audio_sources')}")
+        _assert({"bpm", "beats_per_bar", "downbeat"} <= props("ACE_PT_sub_source_settings"),
+                f"Tempo fields in Source Settings: {props('ACE_PT_sub_source_settings')}")
+        _assert(("operator", "audiocore.detect_source_tempo_meter") in drawn["ACE_PT_sub_source_settings"],
+                "No Detect Features")
+        _assert(("prop", "ace_mute_strips_during_preview") not in drawn["ACE_PT_sub_engine_settings"], "Mute toggle is back")
         _assert({"live_from_start", "live_record", "live_disable_simulation_cache", "live_solid_viewports"}
                 <= props("ACE_PT_live_session"), f"Live options: {props('ACE_PT_live_session')}")
         _assert(("prop", "ace_file_working_sample_rate") in drawn["ACE_PT_sub_engine_settings"], "No sample rate row")

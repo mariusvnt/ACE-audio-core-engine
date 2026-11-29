@@ -283,6 +283,10 @@ class GraphCompiler(SampleRates, RequiredNodes, GraphBuild):
             if proxy is not None and getattr(source, "stable_id", ""):
                 with utils.logged_errors("compiler.GraphCompiler.compile_scene_frontends#mark"):
                     ACEProxyManager._mark_proxy(proxy, source.stable_id)
+        with utils.logged_errors("compiler.GraphCompiler.compile_scene_frontends#source_menu"):
+            from ....nodes.source_menu import sync_all
+
+            sync_all(scene)  # a pick no depsgraph update has applied yet, before the read
         frontends = self.engine.frontends.discover_scene_frontends(scene)
         membership_signature = self.engine.frontends._frontend_membership_signature(frontends)
         self._last_frontend_membership_signature = membership_signature

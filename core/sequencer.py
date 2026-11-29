@@ -184,13 +184,10 @@ def snap_back(strip, scene) -> None:
         strip.channel = channel
 
 
-def preview_mutes_strips(scene, engine) -> bool:
-    """True while a preview plays through ACE's monitor, and the setting asks for the band alone."""
+def preview_mutes_strips(engine) -> bool:
+    """True while a preview plays through ACE's monitor: the band is then heard alone."""
     if engine is None or bool(getattr(engine, "render_active", False)):
         return False  # a render mixes the strips into the video: never muted there
-    settings = getattr(getattr(scene, "audiocore", None), "engine_settings", None)
-    if not bool(getattr(settings, "ace_mute_strips_during_preview", True)):
-        return False
     return any(getattr(graph, "preview_task_ids", None) for graph in getattr(engine, "graphs", {}).values())
 
 
@@ -199,7 +196,7 @@ def apply_preview_mute(scene, engine) -> None:
     strips = tagged_strips(scene)
     if not strips:
         return
-    mute = preview_mutes_strips(scene, engine)
+    mute = preview_mutes_strips(engine)
     for strip in strips:
         if mute:
             if not strip.mute:

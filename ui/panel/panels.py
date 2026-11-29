@@ -337,12 +337,11 @@ class ACE_PT_sub_engine_settings(bpy.types.Panel):
             return
         layout = self.layout
         property_split_row(layout, "Sample Rate").prop(eng_settings, "ace_file_working_sample_rate", expand=True)
-        property_column(layout).prop(eng_settings, "ace_mute_strips_during_preview")
         layout.operator("audiocore.reset_engine", icon="FILE_REFRESH")
 
 
 class ACE_PT_audio_sources(bpy.types.Panel):
-    """Panel for managing audio sources: file or live, proxy status, and metadata."""
+    """Panel for managing audio sources: the list, what each one reads, and what is wrong with it."""
 
     bl_label = "Audio Inputs"
     bl_idname = "ACE_PT_audio_sources"
@@ -379,7 +378,6 @@ class ACE_PT_audio_sources(bpy.types.Panel):
             col.prop(active_source, "source_type", text="Type")
             if active_source.source_type == 'FILE':
                 col.prop(active_source, "filepath", text="File")
-                _draw_source_strip(layout, context, active_source)
             else:
                 col.prop(active_source, "live_transport", text="Input Method")
                 if str(getattr(active_source, "live_transport", "SOUNDDEVICE") or "SOUNDDEVICE") == "UDP":
@@ -388,14 +386,11 @@ class ACE_PT_audio_sources(bpy.types.Panel):
                     col.prop(active_source, "live_udp_sample_rate", text="Sample Rate")
                 else:
                     col.prop(active_source, "live_device_selector", text="Audio Input")
-                col.prop(active_source, "ace_buffer_latency", text="Buffer Latency")
                 live_status = getattr(active_source, "live_status", "")
                 if live_status:
                     warn = layout.row()
                     warn.alert = True
                     warn.label(text=live_status, icon="ERROR")
-            _draw_source_tempo(layout, active_source)
-            _draw_source_info(layout, context, active_source)
         else:
             return
 
@@ -423,9 +418,42 @@ class ACE_PT_audio_sources(bpy.types.Panel):
             err_row.label(text=file_error, icon="ERROR")
 
 
+class ACE_PT_sub_source_settings(bpy.types.Panel):
+    """Sub-panel of Audio Inputs: the active source's settings, beyond which audio it reads."""
+
+    bl_label = "Source Settings"
+    bl_idname = "ACE_PT_sub_source_settings"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "Audio Core Engine"
+    bl_parent_id = "ACE_PT_audio_sources"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        from ...utils import _get_active_source
+
+        if not hasattr(context.scene, "audiocore") or _ui_is_blocked(context):
+            return False
+        return _get_active_source(context)[1] is not None
+
+    def draw(self, context):
+        from ...utils import _get_active_source
+
+        layout = self.layout
+        _, source = _get_active_source(context)
+        if not source:
+            return
+        if source.source_type != 'FILE':
+            property_column(layout).prop(source, "ace_buffer_latency", text="Buffer Latency")
+        _draw_source_tempo(layout, source)
+        if source.source_type == 'FILE':
+            _draw_source_strip(layout, context, source)  # right under the detect button
+        _draw_source_info(layout, context, source)
+
 
 def _draw_source_strip(layout, context, source) -> None:
-    """Add to Sequencer, or the strip ACE added: its name and channel, and Snap Back when it moved."""
+    """Add to Sequencer, or Remove from Sequencer once ACE's strip is there, and Snap Back when it moved."""
     from ...core import sequencer
 
     strip = sequencer.strip_for_source(context.scene, getattr(source, "stable_id", ""))
@@ -435,7 +463,6 @@ def _draw_source_strip(layout, context, source) -> None:
         row.operator("audiocore.add_source_strip", icon="SEQUENCE")
         return
     box = layout.column(align=True)
-    box.label(text=f"Sequencer: {strip.name}, channel {int(strip.channel)}{' (muted)' if strip.mute else ''}", icon="SEQUENCE")
     moved = sequencer.misalignment(strip, context.scene)
     if moved is not None:
         warn = box.row()
@@ -463,18 +490,24 @@ def _draw_source_tempo(layout, source) -> None:
     col.prop(source, "downbeat", text="First Downbeat")
     if str(getattr(source, "source_type", "") or "").upper() != "FILE":
         return
-    row = layout.row()
-    row.enabled = bool(str(getattr(source, "filepath", "") or "").strip())
-    row.operator("audiocore.detect_source_tempo_meter", icon="VIEWZOOM")
     try:
         status = str(source.get("ace_tempo_detect_status", "") or "")
         message = str(source.get("ace_tempo_detect_message", "") or "")
+        # "ready" too: a file saved before ACE noted that it had detected.
+        detected = bool(source.get("ace_tempo_detected", False)) or status == "ready"
     except Exception as exc:
         utils.note_swallowed("panels._draw_source_tempo", exc)
-        status, message = "", ""
+        status, message, detected = "", "", False
+    row = layout.row()
+    row.enabled = bool(str(getattr(source, "filepath", "") or "").strip())
+    row.operator(
+        "audiocore.detect_source_tempo_meter",
+        text="Re-detect Features" if detected else "Detect Features",
+        icon="VIEWZOOM",
+    )
     # Once found, the values are in the fields above: only a detection under way or failed is said.
     if status == "pending":
-        layout.label(text=message or "Detecting...", icon="TIME")
+        layout.label(text="Detecting features...", icon="TIME")
     elif status == "failed":
         warn = layout.row()
         warn.alert = True
@@ -532,7 +565,7 @@ class ACE_PT_information_streams(bpy.types.Panel):
 
 
 class ACE_PT_information_streams_description(bpy.types.Panel):
-    """Sub-panel showing the description of the currently selected graph node."""
+    """Sub-panel describing each output of the currently selected graph node."""
 
     bl_label = "Description"
     bl_idname = "ACE_PT_information_streams_description"
@@ -547,9 +580,8 @@ class ACE_PT_information_streams_description(bpy.types.Panel):
         return (not _ui_is_blocked(context)) and bool(_selected_node_description(context))
 
     def draw(self, context):
-        description = _selected_node_description(context)
-        if description:
-            _draw_selected_node_description(self.layout, context, description)
+        for paragraph in _selected_node_description(context):
+            _draw_selected_node_description(self.layout, context, paragraph)
 
 
 class ACE_PT_capture_influx(bpy.types.Panel):
@@ -628,6 +660,7 @@ classes = (
     ACE_PT_sub_latency_measures,
     ACE_PT_sub_engine_settings,
     ACE_PT_audio_sources,
+    ACE_PT_sub_source_settings,
     ACE_PT_information_streams,
     ACE_PT_information_streams_description,
     ACE_PT_capture_influx,

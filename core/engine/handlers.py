@@ -352,10 +352,11 @@ def _note_scene_edits(engine, scene, depsgraph) -> None:
             # change shows or hides the inputs it uses: in any tree with an ACE node, a tree
             # holding only controllers included. Neither writes when nothing changed.
             with utils.logged_errors("handlers._note_scene_edits#placement"):
-                from ...nodes import placement
+                from ...nodes import placement, source_menu
 
                 placement.place_new_nodes(tree, scene)
                 placement.sync_tree_mode_sockets(tree)
+                source_menu.sync_tree(tree, scene)  # a source picked on a Source node
         if not FrontendTracker._tree_is_ace_managed(tree):
             continue
         seen_targets.add(key)

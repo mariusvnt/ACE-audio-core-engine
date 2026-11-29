@@ -23,6 +23,7 @@ from typing import Any
 from ..vars import ACE_NODES, SOURCE_KIND, SPLITTER_KIND, node_is_native, resolve_node_mode
 from .. import utils
 from .identity import is_ace_group, node_kind, sink_names, tree_key
+from .source_menu import SYNC_KEY, is_menu_socket
 
 GROUP_INPUT = "gi"
 
@@ -126,9 +127,13 @@ def tree_content_signature(tree) -> str:
         is_group = str(getattr(node, "type", "") or "") == "GROUP"
         if node_kind(node)[0] or is_group:
             name = str(getattr(node, "name", "") or "")
-            ace_props = tuple(sorted((k, repr(node[k])) for k in keys if str(k).startswith("ace_")))
+            # Not the dropdown's item or what it last agreed on: what a Source reads is in its
+            # proxy or its group, and renaming a source renames the item.
+            ace_props = tuple(sorted(
+                (k, repr(node[k])) for k in keys if str(k).startswith("ace_") and k != SYNC_KEY))
             values = tuple(
-                (str(getattr(sock, "identifier", "")), bool(getattr(sock, "is_linked", False)), repr(_socket_value(sock)))
+                (str(getattr(sock, "identifier", "")), bool(getattr(sock, "is_linked", False)),
+                 "" if is_menu_socket(node, sock) else repr(_socket_value(sock)))
                 for sock in getattr(node, "inputs", []) or []
             )
         tokens.append((
@@ -306,7 +311,8 @@ def _parse_ace(node, category: str, node_type: str, order: int) -> AceEntry:
     for i, sock in enumerate(node.inputs):
         data_type = input_defs[i][0] if i < len(input_defs) else (
             "NodeSocketString" if "Attribute ID" in str(sock.name) else "NodeSocketFloat")
-        value = getattr(sock, "default_value", None)
+        # A Source's dropdown is no setting: its item's name must not reach a task or a signal.
+        value = None if is_menu_socket(node, sock) else getattr(sock, "default_value", None)
         entry.inputs.append((str(sock.name), data_type, plain_value(value)))
         verdict, detail = judge_input(node, category, node_type, i, sock, data_type) if sock.is_linked else ("ok", None)
         if verdict == "constant":
