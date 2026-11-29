@@ -8,6 +8,7 @@ from ...abstract_tree import ACEAbstractNode, ACEAbstractTree
 from ...tasks.block_size import resolve_preview_block_size
 from ...tasks.chunk import AudioChunk, SAMPLE_RATE
 from ..common import engine_settings
+from ....vars import PREVIEW_KIND
 from .monitor import _ACEPreviewAudioMonitor
 
 
@@ -128,20 +129,6 @@ class PreviewRouter:
                 return False
         return True
 
-    @staticmethod
-    def _task_current_chunk_for_frame(task: Any, frame_index: int):
-        try:
-            chunk_frame = utils.as_int(getattr(task, "_current_chunk_frame", None), -1)
-        except Exception as exc:
-            utils.note_swallowed("router.PreviewRouter._task_current_chunk_for_frame", exc)
-            chunk_frame = -1
-        if chunk_frame != int(frame_index):
-            return None
-        chunk = getattr(task, "_current_chunk", None)
-        if hasattr(chunk, "mono") and hasattr(chunk, "sample_rate"):
-            return chunk
-        return None
-
     def _start_preview_worker(self):
         if self._preview_worker_thread is not None and self._preview_worker_thread.is_alive():
             return
@@ -218,9 +205,7 @@ class PreviewRouter:
         if abstract_tree is None:
             return "", candidates
         for node_id, node in (getattr(abstract_tree, "nodes", {}) or {}).items():
-            if str(getattr(node, "category", "") or "") != "utilities":
-                continue
-            if str(getattr(node, "type", "") or "") != "preview_sink":
+            if (str(getattr(node, "category", "") or ""), str(getattr(node, "type", "") or "")) != PREVIEW_KIND:
                 continue
             candidates.append(str(node_id))
         if not candidates:

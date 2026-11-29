@@ -20,9 +20,10 @@ import hashlib
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..vars import ACE_NODES, resolve_node_mode
+from ..vars import ACE_NODES, SOURCE_KIND, SPLITTER_KIND, node_is_native, resolve_node_mode
 from .. import utils
 from .identity import is_ace_group, node_kind, sink_names, tree_key
+from .source_menu import SYNC_KEY, is_menu_socket
 
 GROUP_INPUT = "gi"
 
@@ -41,6 +42,7 @@ class AceEntry:
     linked_inputs: tuple = ()
     source_id: str = ""  # a Source node's own source (its proxy or its shader group)
     source_input: str = ""  # a Source node whose Proxy Object comes from this Group Input socket
+    ignored: list = field(default_factory=list)  # link_rules.IgnoredLink per input ACE ignores
 
 
 @dataclass
@@ -63,6 +65,7 @@ class Definition:
     #       | ("viewer", name, identifier)]
     flows: dict = field(default_factory=dict)
     viewers: dict = field(default_factory=dict)  # viewer name -> identifier of the input it plays
+    ignored: list = field(default_factory=list)  # link_rules.IgnoredLink: links into ACE nodes that ACE ignores
 
     @property
     def uses_ace(self) -> bool:
@@ -124,9 +127,13 @@ def tree_content_signature(tree) -> str:
         is_group = str(getattr(node, "type", "") or "") == "GROUP"
         if node_kind(node)[0] or is_group:
             name = str(getattr(node, "name", "") or "")
-            ace_props = tuple(sorted((k, repr(node[k])) for k in keys if str(k).startswith("ace_")))
+            # Not the dropdown's item or what it last agreed on: what a Source reads is in its
+            # proxy or its group, and renaming a source renames the item.
+            ace_props = tuple(sorted(
+                (k, repr(node[k])) for k in keys if str(k).startswith("ace_") and k != SYNC_KEY))
             values = tuple(
-                (str(getattr(sock, "identifier", "")), bool(getattr(sock, "is_linked", False)), repr(_socket_value(sock)))
+                (str(getattr(sock, "identifier", "")), bool(getattr(sock, "is_linked", False)),
+                 "" if is_menu_socket(node, sock) else repr(_socket_value(sock)))
                 for sock in getattr(node, "inputs", []) or []
             )
         tokens.append((
@@ -139,7 +146,8 @@ def tree_content_signature(tree) -> str:
         tokens.append((
             "l", _node_pointer(link.from_node), str(link.from_socket.identifier),
             _node_pointer(link.to_node), str(link.to_socket.identifier),
-            bool(getattr(link, "is_muted", False)), bool(getattr(link, "is_valid", True)),
+            # Not is_valid: ACE marks the links it ignores, and that must not read as an edit.
+            bool(getattr(link, "is_muted", False)),
         ))
     payload = repr(tokens).encode("utf-8", "ignore")
     return hashlib.blake2b(payload, digest_size=16).hexdigest()
@@ -155,6 +163,18 @@ def definition(tree) -> Definition:
     parsed = _parse(tree, key, signature)
     _cache[key] = parsed
     return parsed
+
+
+def engine_kind(node) -> tuple[str, str]:
+    """(category, type) of an ACE node the engine computes, ("", "") for any other node.
+
+    A native node (a controller) computes in Blender: to the engine it is like any other node,
+    which a flow goes through.
+    """
+    category, node_type = node_kind(node)
+    if category and node_is_native(category, node_type):
+        return "", ""
+    return category, node_type
 
 
 def is_user_group_node(node) -> bool:
@@ -175,7 +195,7 @@ def tree_uses_ace(tree, _seen=None) -> bool:
     seen[key] = False
     found = False
     for node in getattr(tree, "nodes", []) or []:
-        if node_kind(node)[0]:
+        if engine_kind(node)[0]:
             found = True
             break
         if is_user_group_node(node) and tree_uses_ace(node.node_tree, seen):
@@ -261,7 +281,7 @@ def _targets(start_socket) -> list:
                 continue
             seen.add(marker)
             node_type = str(getattr(node, "type", "") or "")
-            if node_kind(node)[0]:
+            if engine_kind(node)[0]:
                 found.append(("ace", node.name, _input_index(node, to_socket)))
             elif node_type == "GROUP_OUTPUT":
                 found.append(("go", str(to_socket.identifier), _input_index(node, to_socket), str(to_socket.name)))
@@ -275,7 +295,7 @@ def _targets(start_socket) -> list:
 
 
 def _parse_ace(node, category: str, node_type: str, order: int) -> AceEntry:
-    if (category, node_type) == ("delta", "frequency_splitter"):
+    if (category, node_type) == SPLITTER_KIND:
         input_defs = [("NodeSocketBundle", "Audio In")] + [
             ("NodeSocketFloat", f"Split Freq {k + 1}") for k in range(len(node.inputs) - 1)
         ]
@@ -284,13 +304,25 @@ def _parse_ace(node, category: str, node_type: str, order: int) -> AceEntry:
         node_def = ACE_NODES[category]["nodes"][node_type]
         input_defs = node_def.get("inputs", [])
         output_defs = node_def.get("outputs", [])
+    from .link_rules import judge_input
+
     entry = AceEntry(name=str(node.name), category=category, node_type=node_type, order=order)
     linked = []
     for i, sock in enumerate(node.inputs):
         data_type = input_defs[i][0] if i < len(input_defs) else (
             "NodeSocketString" if "Attribute ID" in str(sock.name) else "NodeSocketFloat")
-        value = getattr(sock, "default_value", None)
+        # A Source's dropdown is no setting: its item's name must not reach a task or a signal.
+        value = None if is_menu_socket(node, sock) else getattr(sock, "default_value", None)
         entry.inputs.append((str(sock.name), data_type, plain_value(value)))
+        verdict, detail = judge_input(node, category, node_type, i, sock, data_type) if sock.is_linked else ("ok", None)
+        if verdict == "constant":
+            entry.params[f"in_{i}"] = detail  # a constant chain: its value, as if typed in
+            continue
+        if verdict == "ignored":
+            entry.ignored.append(detail)  # read as the socket's own value
+            if value is not None and not hasattr(value, "bl_rna") and "Bundle" not in str(data_type):
+                entry.params[f"in_{i}"] = value.to_tuple() if hasattr(value, "to_tuple") else value
+            continue
         if sock.is_linked:
             linked.append(i)
             ident = _feed(sock)
@@ -314,7 +346,7 @@ def _parse_ace(node, category: str, node_type: str, order: int) -> AceEntry:
     entry.params["frontend_node_index"] = order
     for i, sock in enumerate(node.outputs):
         entry.outputs.append((str(sock.name), output_defs[i][0] if i < len(output_defs) else "NodeSocketFloat"))
-    if (category, node_type) == ("source_mngmt", "src"):
+    if (category, node_type) == SOURCE_KIND:
         from .source_nodes import node_source_id
 
         entry.source_id = node_source_id(node)
@@ -327,11 +359,12 @@ def _parse_ace(node, category: str, node_type: str, order: int) -> AceEntry:
 def _parse(tree, key: str, signature: str) -> Definition:
     parsed = Definition(key=key, signature=signature)
     for order, node in enumerate(getattr(tree, "nodes", []) or []):
-        category, node_type = node_kind(node)
+        category, node_type = engine_kind(node)
         node_type_name = str(getattr(node, "type", "") or "")
         if category:
             with utils.logged_errors("definitions._parse#ace"):
                 parsed.ace[node.name] = _parse_ace(node, category, node_type, order)
+                parsed.ignored.extend(parsed.ace[node.name].ignored)
                 for out_idx, sock in enumerate(node.outputs):
                     if sock.is_linked:
                         parsed.flows[("ace", node.name, out_idx)] = _targets(sock)
@@ -360,4 +393,9 @@ def _parse(tree, key: str, signature: str) -> Definition:
             heard = next((s for s in node.inputs if s.is_linked and str(getattr(s, "type", "")) == "BUNDLE"), None)
             if heard is not None:
                 parsed.viewers[node.name] = str(heard.identifier)
+    # What ACE ignores reaches no node: the reading never follows it.
+    dropped = {("ace", item.node_name, item.input_index) for item in parsed.ignored}
+    if dropped:
+        for port, targets in parsed.flows.items():
+            parsed.flows[port] = [t for t in targets if tuple(t) not in dropped]
     return parsed

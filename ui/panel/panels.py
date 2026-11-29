@@ -6,7 +6,7 @@ import bpy  # type: ignore
 import textwrap
 from ...core.engine.engine import ACEAudioEngine
 from ... import utils
-from .helpers import _deal_breakers, _source_display_sample_rate, _source_list_icon, _ui_is_blocked, property_column
+from .helpers import _deal_breakers, _source_display_sample_rate, _source_list_icon, _ui_is_blocked, property_column, property_split_row
 from .selection import _draw_bake_controls, _draw_selected_node_description, _draw_selected_operator, _selected_node_description
 from . import operator_tree
 from . import sync
@@ -255,14 +255,6 @@ class ACE_PT_unsatisfactory_config(bpy.types.Panel):
                 col.label(text=chunk)
 
 
-def _averaged_latency(metrics, key: str) -> float:
-    """The recent average of latency *key*; the current value before any was recorded, and 0 while stopped."""
-    if not metrics.get("has_data"):
-        return 0.0
-    average = usage.average(key)
-    return float(metrics[key]) if average is None else average
-
-
 def _draw_meter(layout, label: str, share: float, text: str) -> None:
     """A labelled read-only bar."""
     row = layout.split(factor=0.25)
@@ -271,7 +263,7 @@ def _draw_meter(layout, label: str, share: float, text: str) -> None:
 
 
 class ACE_PT_project_settings(bpy.types.Panel):
-    """Top-level engine status panel: latency against the frame budget, CPU and GPU load."""
+    """Top-level engine status panel: ACE's time per frame against the frame budget, CPU and GPU load."""
 
     bl_label = "Engine Status"
     bl_idname = "ACE_PT_project_settings"
@@ -293,7 +285,7 @@ class ACE_PT_project_settings(bpy.types.Panel):
         fps_base = float(getattr(render, "fps_base", 1.0) or 1.0)
         scene_fps = raw_fps / fps_base if fps_base > 0.0 else raw_fps
         budget_ms = 1000.0 / max(scene_fps, 1e-6)
-        latency_ms = _averaged_latency(latency_metrics, 'total_latency_ms')
+        latency_ms = float(latency_metrics['total_latency_ms'])
         _draw_meter(layout, "Latency", latency_ms / budget_ms, f"{latency_ms:.2f} ms")
         for key, label in (("cpu", "CPU"), ("gpu", "GPU")):
             value = usage.average(key)
@@ -318,9 +310,9 @@ class ACE_PT_sub_latency_measures(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         latency_metrics = _engine_latency_metrics(context)
-        layout.label(text=f"Source Input: {_averaged_latency(latency_metrics, 'input_total_ms'):.2f} ms")
-        layout.label(text=f"Audio Analysis: {_averaged_latency(latency_metrics, 'engine_total_ms'):.2f} ms")
-        layout.label(text=f"Blender Side: {_averaged_latency(latency_metrics, 'blender_total_ms'):.2f} ms")
+        layout.label(text=f"Source Input: {latency_metrics['input_total_ms']:.2f} ms")
+        layout.label(text=f"Audio Analysis: {latency_metrics['engine_total_ms']:.2f} ms")
+        layout.label(text=f"Blender Side: {latency_metrics['blender_total_ms']:.2f} ms")
 
 
 class ACE_PT_sub_engine_settings(bpy.types.Panel):
@@ -344,12 +336,12 @@ class ACE_PT_sub_engine_settings(bpy.types.Panel):
         if eng_settings is None:
             return
         layout = self.layout
-        property_column(layout).prop(eng_settings, "ace_file_working_sample_rate", text="Sample Rate", expand=True)
+        property_split_row(layout, "Sample Rate").prop(eng_settings, "ace_file_working_sample_rate", expand=True)
         layout.operator("audiocore.reset_engine", icon="FILE_REFRESH")
 
 
 class ACE_PT_audio_sources(bpy.types.Panel):
-    """Panel for managing audio sources: file or live, proxy status, and metadata."""
+    """Panel for managing audio sources: the list, what each one reads, and what is wrong with it."""
 
     bl_label = "Audio Inputs"
     bl_idname = "ACE_PT_audio_sources"
@@ -394,7 +386,6 @@ class ACE_PT_audio_sources(bpy.types.Panel):
                     col.prop(active_source, "live_udp_sample_rate", text="Sample Rate")
                 else:
                     col.prop(active_source, "live_device_selector", text="Audio Input")
-                col.prop(active_source, "ace_buffer_latency", text="Buffer Latency")
                 live_status = getattr(active_source, "live_status", "")
                 if live_status:
                     warn = layout.row()
@@ -427,6 +418,59 @@ class ACE_PT_audio_sources(bpy.types.Panel):
             err_row.label(text=file_error, icon="ERROR")
 
 
+class ACE_PT_sub_source_settings(bpy.types.Panel):
+    """Sub-panel of Audio Inputs: the active source's settings, beyond which audio it reads."""
+
+    bl_label = "Source Settings"
+    bl_idname = "ACE_PT_sub_source_settings"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "Audio Core Engine"
+    bl_parent_id = "ACE_PT_audio_sources"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        from ...utils import _get_active_source
+
+        if not hasattr(context.scene, "audiocore") or _ui_is_blocked(context):
+            return False
+        return _get_active_source(context)[1] is not None
+
+    def draw(self, context):
+        from ...utils import _get_active_source
+
+        layout = self.layout
+        _, source = _get_active_source(context)
+        if not source:
+            return
+        if source.source_type != 'FILE':
+            property_column(layout).prop(source, "ace_buffer_latency", text="Buffer Latency")
+        _draw_source_tempo(layout, source)
+        if source.source_type == 'FILE':
+            _draw_source_strip(layout, context, source)  # right under the detect button
+        _draw_source_info(layout, context, source)
+
+
+def _draw_source_strip(layout, context, source) -> None:
+    """Add to Sequencer, or Remove from Sequencer once ACE's strip is there, and Snap Back when it moved."""
+    from ...core import sequencer
+
+    strip = sequencer.strip_for_source(context.scene, getattr(source, "stable_id", ""))
+    if strip is None:
+        row = layout.row()
+        row.enabled = bool(str(getattr(source, "filepath", "") or "").strip()) and not str(getattr(source, "ace_source_error", "") or "")
+        row.operator("audiocore.add_source_strip", icon="SEQUENCE")
+        return
+    box = layout.column(align=True)
+    moved = sequencer.misalignment(strip, context.scene)
+    if moved is not None:
+        warn = box.row()
+        warn.alert = True
+        warn.label(text=moved, icon="ERROR")
+        box.operator("audiocore.snap_source_strip", icon="SNAP_ON")
+    box.operator("audiocore.remove_source_strip", icon="X")
+
 
 def _source_is_configured(source) -> bool:
     """True once the source points at audio: a file, or a live route."""
@@ -438,98 +482,55 @@ def _source_is_configured(source) -> bool:
     return src_type == "LIVE" and (transport == "UDP" or bool(device))
 
 
-class _ACESourceSubPanel:
-    """A closed-by-default sub-panel about the active audio source."""
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = "Audio Core Engine"
-    bl_parent_id = "ACE_PT_audio_sources"
-    bl_options = {'DEFAULT_CLOSED'}
-
-    @classmethod
-    def poll(cls, context):
-        from ...utils import _get_active_source
-        _, active_source = _get_active_source(context)
-        return active_source is not None and not _ui_is_blocked(context)
-
-
-class ACE_PT_sub_source_info(_ACESourceSubPanel, bpy.types.Panel):
-    """Sample rate and duration of the active source."""
-
-    bl_label = "Info"
-    bl_idname = "ACE_PT_sub_source_info"
-    bl_order = 0
-
-    def draw(self, context):
-        from ...utils import _get_active_source
-        layout = self.layout
-        _, source = _get_active_source(context)
-        if source is None or not _source_is_configured(source):
-            layout.label(text="No audio selected for this source.", icon="INFO")
-            return
-        col = layout.column(align=True)
-        duration = float(getattr(source, "duration", 0.0) or 0.0)
-        rate = _source_display_sample_rate(source)
-        if rate > 0:
-            col.label(text=f"Sample Rate: {rate}Hz")
-        if duration > 0.0:
-            minutes, seconds = divmod(int(round(duration)), 60)
-            col.label(text=f"Duration: {minutes} min {seconds} s")
-            # The audio starts on the scene's first frame and runs at the file's frame rate.
-            render = context.scene.render
-            frames = max(math.ceil(duration * render.fps / render.fps_base - 1e-6), 1)
-            first = context.scene.frame_start
-            col.label(text=f"Frame Span: {first} - {first + frames - 1} ({frames} frames)")
-        if rate <= 0 and duration <= 0.0:
-            col.label(text="Metadata unavailable for the selected source.", icon="INFO")
+def _draw_source_tempo(layout, source) -> None:
+    """BPM, Beats per Bar and the first Downbeat, and the button that detects them in a file."""
+    col = property_column(layout)
+    col.prop(source, "bpm", text="BPM")
+    col.prop(source, "beats_per_bar", text="Beats per Bar")
+    col.prop(source, "downbeat", text="First Downbeat")
+    if str(getattr(source, "source_type", "") or "").upper() != "FILE":
+        return
+    try:
+        status = str(source.get("ace_tempo_detect_status", "") or "")
+        message = str(source.get("ace_tempo_detect_message", "") or "")
+        # "ready" too: a file saved before ACE noted that it had detected.
+        detected = bool(source.get("ace_tempo_detected", False)) or status == "ready"
+    except Exception as exc:
+        utils.note_swallowed("panels._draw_source_tempo", exc)
+        status, message, detected = "", "", False
+    row = layout.row()
+    row.enabled = bool(str(getattr(source, "filepath", "") or "").strip())
+    row.operator(
+        "audiocore.detect_source_tempo_meter",
+        text="Re-detect Features" if detected else "Detect Features",
+        icon="VIEWZOOM",
+    )
+    # Once found, the values are in the fields above: only a detection under way or failed is said.
+    if status == "pending":
+        layout.label(text="Detecting features...", icon="TIME")
+    elif status == "failed":
+        warn = layout.row()
+        warn.alert = True
+        warn.label(text=message or "Detection failed.", icon="ERROR")
 
 
-class ACE_PT_sub_tempo_meter(_ACESourceSubPanel, bpy.types.Panel):
-    """Sub-panel for per-source BPM and beats-per-bar settings."""
-
-    bl_label = "Tempo & Meter"
-    bl_idname = "ACE_PT_sub_tempo_meter"
-    bl_order = 1
-
-    def draw(self, context):
-        from ...utils import _get_active_source
-        layout = self.layout
-        _, src = _get_active_source(context)
-
-        if not src:
-            layout.label(text="No Source Selected")
-            return
-
-        trigger_row = layout.row()
-        trigger_row.enabled = bool(
-            str(getattr(src, "source_type", "") or "").upper() == "FILE"
-            and str(getattr(src, "filepath", "") or "").strip()
-        )
-        trigger_row.operator(
-            "audiocore.detect_source_tempo_meter",
-            text="Auto Detect BPM / BPB",
-            icon="FILE_REFRESH",
-        )
-
-        try:
-            detect_status = str(src.get("ace_tempo_detect_status", "") or "")
-            detect_message = str(src.get("ace_tempo_detect_message", "") or "")
-        except Exception as exc:
-            utils.note_swallowed("panels.ACE_PT_sub_tempo_meter.draw#2", exc)
-            detect_status = ""
-            detect_message = ""
-        if detect_status == "pending":
-            layout.label(text=detect_message or "Tempo detection in progress...", icon="TIME")
-        elif detect_status == "ready":
-            layout.label(text=detect_message or "Tempo detection updated the active source.", icon="CHECKMARK")
-        elif detect_status == "failed":
-            warn = layout.row()
-            warn.alert = True
-            warn.label(text=detect_message or "Tempo detection failed.", icon="ERROR")
-
-        row = layout.row(align=True)
-        row.prop(src, "bpm", text="BPM")
-        row.prop(src, "beats_per_bar", text="Beats/Bar")
+def _draw_source_info(layout, context, source) -> None:
+    """Sample rate, duration and frame span of the source's audio."""
+    if not _source_is_configured(source):
+        return
+    col = layout.column(align=True)
+    duration = float(getattr(source, "duration", 0.0) or 0.0)
+    rate = _source_display_sample_rate(source)
+    if rate > 0:
+        col.label(text=f"Sample Rate: {rate} Hz")
+    if duration > 0.0:
+        minutes, seconds = divmod(int(round(duration)), 60)
+        col.label(text=f"Duration: {minutes} min {seconds} s")
+        # The audio starts on the scene's first frame and runs at the file's frame rate.
+        render = context.scene.render
+        frames = max(math.ceil(duration * render.fps / render.fps_base - 1e-6), 1)
+        first = context.scene.frame_start
+        col.label(text=f"Frame Span: {first} - {first + frames - 1} ({frames} frames)")
 
 
 class ACE_PT_information_streams(bpy.types.Panel):
@@ -564,7 +565,7 @@ class ACE_PT_information_streams(bpy.types.Panel):
 
 
 class ACE_PT_information_streams_description(bpy.types.Panel):
-    """Sub-panel showing the description of the currently selected graph node."""
+    """Sub-panel describing each output of the currently selected graph node."""
 
     bl_label = "Description"
     bl_idname = "ACE_PT_information_streams_description"
@@ -579,13 +580,12 @@ class ACE_PT_information_streams_description(bpy.types.Panel):
         return (not _ui_is_blocked(context)) and bool(_selected_node_description(context))
 
     def draw(self, context):
-        description = _selected_node_description(context)
-        if description:
-            _draw_selected_node_description(self.layout, context, description)
+        for paragraph in _selected_node_description(context):
+            _draw_selected_node_description(self.layout, context, paragraph)
 
 
 class ACE_PT_capture_influx(bpy.types.Panel):
-    """Panel providing bake controls for writing stream outputs to f-curves."""
+    """Bake controls: a file source's outputs, baked into Blender data (core/bake_store.py)."""
 
     bl_label = "Baking"
     bl_idname = "ACE_PT_capture_influx"
@@ -604,26 +604,15 @@ class ACE_PT_capture_influx(bpy.types.Panel):
         _draw_bake_controls(layout, context)
 
 
-def _use_text(use, source_names: dict) -> str:
-    """"Cube › GeometryNodes › Group: Drums, 2 uses share it"."""
-    owners = list(use.owners or []) or ["no owner"]
-    where = " › ".join([owners[0], *use.chain])
-    if len(owners) > 1:
-        where += f" (+{len(owners) - 1})"
-    sources = ", ".join(source_names.get(s, s) for s in use.sources) or "no source"
-    shared = f", {use.shared_with + 1} uses share it" if use.shared_with else ""
-    return f"{where}: {sources}{shared}"
+class ACE_PT_live_session(bpy.types.Panel):
+    """A live session: playback that never drops or wraps a frame (core/live.py), and how it keeps up."""
 
-
-class ACE_PT_active_instances(bpy.types.Panel):
-    """Every compiled ACE node: where it is used, what each use reads, what is shared, what conflicts."""
-
-    bl_label = "Active ACE Instances"
-    bl_idname = "ACE_PT_active_instances"
+    bl_label = "Live"
+    bl_idname = "ACE_PT_live_session"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = "Audio Core Engine"
-    bl_order = 5
+    bl_order = 6
     bl_options = {'DEFAULT_CLOSED'}
 
     @classmethod
@@ -631,28 +620,34 @@ class ACE_PT_active_instances(bpy.types.Panel):
         return hasattr(context.scene, "audiocore") and not _ui_is_blocked(context)
 
     def draw(self, context):
-        from .instances import instance_report
-
         layout = self.layout
-        report = instance_report(ACEAudioEngine.get_instance(context.scene))
-        if not report:
-            layout.label(text="No ACE node is compiled.", icon='INFO')
+        engine = ACEAudioEngine.get_instance(context.scene)
+        session = getattr(engine, "live_session", None) if engine is not None else None
+        if session is None:
+            settings = context.scene.audiocore.engine_settings
+            layout.operator("audiocore.live_start", icon="PLAY")
+            col = layout.column(align=True)
+            col.prop(settings, "live_from_start")
+            col.prop(settings, "live_record")
+            col.prop(settings, "live_disable_simulation_cache")
+            col.prop(settings, "live_solid_viewports")
+            _draw_selected_node_description(
+                layout, context,
+                "Unlike Play: every frame is shown (a slow frame runs late instead of being skipped), and playback "
+                "never jumps back to the first frame, which would reset controllers and simulations. Stop to "
+                "restore the scene's settings.",
+            )
             return
-        source_names = {str(s.stable_id): str(s.name) for s in context.scene.audiocore.audio_sources}
-        for definition in report:
-            box = layout.box()
-            col = box.column(align=True)
-            head = col.row()
-            head.label(text=definition.node_name, icon='ERROR' if definition.conflicts else 'NODE')
-            head.label(text=definition.tree_name)
-            for use in definition.uses:
-                row = col.row()
-                row.separator(factor=2.0)
-                row.label(text=_use_text(use, source_names))
-            for conflict in definition.conflicts:
-                row = col.row()
-                row.alert = True
-                row.label(text=f"'{conflict['sink_name']}' gets different values: one use keeps it", icon='ERROR')
+        layout.operator("audiocore.live_stop", icon="SNAP_FACE")
+        col = layout.column(align=True)
+        col.label(text=f"{session.measured_fps:.1f} of {session.fps:g} fps, {session.frames} frames")
+        row = col.row()
+        row.alert = session.late_frames > 0
+        row.label(text=f"Late frames: {session.late_frames}")
+        drift = session.drift_s()
+        row = col.row()
+        row.alert = drift > 0.1
+        row.label(text=f"Behind real time: {drift:.2f} s")
 
 
 classes = (
@@ -665,12 +660,11 @@ classes = (
     ACE_PT_sub_latency_measures,
     ACE_PT_sub_engine_settings,
     ACE_PT_audio_sources,
-    ACE_PT_sub_source_info,
-    ACE_PT_sub_tempo_meter,
+    ACE_PT_sub_source_settings,
     ACE_PT_information_streams,
     ACE_PT_information_streams_description,
     ACE_PT_capture_influx,
-    ACE_PT_active_instances,
+    ACE_PT_live_session,
 )
 
 

@@ -5,7 +5,7 @@ from typing import Dict, List, Any, Optional, Tuple
 import numpy as np
 from .filters import NUMBA_AVAILABLE, SCIPY_AVAILABLE, scipy_lfilter
 from ... import utils
-from ...vars import LOUDNESS_FLOOR_DB, resolve_node_mode
+from ...vars import LOUDNESS_FLOOR_DB, ROLE_MEASURE, kinds_with_role, resolve_node_mode
 from .base import ACEAudioTask
 from .chunk import AudioChunk, SAMPLE_RATE, _ensure_audio_chunk
 from .filters import _biquad_filter_block
@@ -22,21 +22,28 @@ def _loudness_db_to_unit(db_value: float) -> float:
     return float((db - LOUDNESS_FLOOR_DB) / (0.0 - LOUDNESS_FLOOR_DB))
 
 
+def _chunk_rms(chunk: AudioChunk) -> float:
+    """RMS of the chunk: in the time domain without a band, in the spectrum inside one."""
+    if not hasattr(chunk, "mono") or chunk.mono.size == 0:
+        return 0.0
+    analysis_mono, _ = _analysis_signals_normalized(chunk)
+    if analysis_mono.size == 0:
+        return 0.0
+    if getattr(chunk, "band_indices", None) is None and getattr(chunk, "band_hz_bounds", None) is None:
+        return _safe_rms(analysis_mono)
+    return chunk.get_feature("rms", lambda: _band_rms(chunk))
+
+
+# The RMS at Loudness's floor: quieter is silence.
+_SILENCE_RMS = 10.0 ** (LOUDNESS_FLOOR_DB / 20.0)
+
+
 class RMSTask(ACEAudioTask):
     """Compute Root-Mean-Square energy of the audio chunk."""
 
     def process(self, inputs):
         chunk = _ensure_audio_chunk(inputs.get(0), self.block_size)
-        if not hasattr(chunk, "mono") or chunk.mono.size == 0:
-            return 0.0
-        analysis_mono, _ = _analysis_signals_normalized(chunk)
-        if analysis_mono.size == 0:
-            return 0.0
-
-        # Unmasked streams: pure time-domain RMS. A band is measured in the spectrum.
-        if getattr(chunk, "band_indices", None) is None and getattr(chunk, "band_hz_bounds", None) is None:
-            return _safe_rms(analysis_mono)
-        return chunk.get_feature("rms", lambda: _band_rms(chunk))
+        return _chunk_rms(chunk)
 
 
 class RMSLoudnessTask(RMSTask):
@@ -66,9 +73,20 @@ class LUFSTask(ACEAudioTask):
         self._last_lufs: float = 0.0
         self._last_frame_request: Optional[int] = None
 
+    # The K-weighting filters settle within this; the Window comes on top for LUFS.
+    _FILTER_SETTLE_S = 0.1
+
     def _reset_temporal_state(self):
         self._weighted_energy = np.zeros(0, dtype=np.float64)
         self._last_lufs = 0.0
+
+    def settle_frames(self, fps: float) -> Optional[int]:
+        window_s = float(getattr(self, "_window_s", self._MAX_WINDOW_S))
+        return int(math.ceil((window_s + self._FILTER_SETTLE_S) * max(float(fps), 1.0)))
+
+    def reset_state(self) -> None:
+        self._reset_temporal_state()
+        self._reset_filter_state()
 
     def _reset_filter_state(self):
         self._prefilter_state[0] = 0.0
@@ -248,6 +266,7 @@ class LUFSTask(ACEAudioTask):
             max_value=self._MAX_WINDOW_S,
         )
         window_samples = max(int(round(window_s * float(sample_rate))), 1)
+        self._window_s = float(window_s)
 
         analysis_mono = _masked_mono_signal(chunk)
         if analysis_mono.size <= 0:
@@ -291,6 +310,9 @@ class PeakTask(LUFSTask):
     def _reset_temporal_state(self):
         self._last_peak = 0.0
 
+    def settle_frames(self, fps: float) -> Optional[int]:
+        return int(math.ceil(self._FILTER_SETTLE_S * max(float(fps), 1.0)))
+
     def process(self, inputs):
         chunk = _ensure_audio_chunk(inputs.get(0), self.block_size)
         frame_idx = utils.as_int(getattr(self, "_current_frame_request", None), -1)
@@ -323,20 +345,41 @@ class PeakTask(LUFSTask):
         return float(self._last_peak)
 
 
+# The frequency ranges that Pitch and Brightness map to 0..1, on a log scale: equal musical
+# intervals are equal steps. The pitch detector searches 20 to 5000 Hz.
+PITCH_RANGE_HZ = (20.0, 5000.0)
+BRIGHTNESS_RANGE_HZ = (20.0, 20000.0)
+
+
+def hz_to_unit(hz: float, low_hz: float, high_hz: float) -> float:
+    """A frequency on 0..1, logarithmic: 0 at *low_hz* and below (and for no frequency), 1 at *high_hz* and above."""
+    value = utils.as_float(hz, 0.0)
+    if not np.isfinite(value) or value <= low_hz:
+        return 0.0
+    if value >= high_hz:
+        return 1.0
+    return float(math.log(value / low_hz) / math.log(high_hz / low_hz))
+
+
+def unit_to_hz(unit: float, low_hz: float, high_hz: float) -> float:
+    """The frequency of a 0..1 value of hz_to_unit (0 gives *low_hz*)."""
+    return float(low_hz * (high_hz / low_hz) ** min(max(float(unit), 0.0), 1.0))
+
+
 class PitchTask(ACEAudioTask):
-    """Estimate the fundamental frequency (pitch) of the audio chunk."""
+    """The fundamental frequency of the chunk, on 0..1 (PITCH_RANGE_HZ, log); 0 without a pitch."""
 
     def process(self, inputs):
         chunk = _ensure_audio_chunk(inputs.get(0), self.block_size)
-        return chunk.get_feature("pitch", lambda: _chunk_pitch(chunk))
+        return hz_to_unit(chunk.get_feature("pitch", lambda: _chunk_pitch(chunk)), *PITCH_RANGE_HZ)
 
 
 class BrightnessTask(ACEAudioTask):
-    """Spectral centroid in Hz: where the energy of the frame (or of its band) sits, from dark to bright."""
+    """Spectral centroid on 0..1 (BRIGHTNESS_RANGE_HZ, log): where the energy of the frame (or of its band) sits."""
 
     def process(self, inputs):
         chunk = _ensure_audio_chunk(inputs.get(0), self.block_size)
-        return chunk.get_feature("brightness", lambda: _band_centroid(chunk))
+        return hz_to_unit(chunk.get_feature("brightness", lambda: _band_centroid(chunk)), *BRIGHTNESS_RANGE_HZ)
 
 
 class TransientTask(ACEAudioTask):
@@ -347,6 +390,17 @@ class TransientTask(ACEAudioTask):
         self._prev_mag: Optional[np.ndarray] = None
         self._prev_sr: int = 0
         self._flux_env: float = 0.0
+
+    # The running average keeps 0.92 of itself per frame: after 64 frames, 0.5 % of the past.
+    _SETTLE_FRAMES = 64
+
+    def settle_frames(self, fps: float) -> Optional[int]:
+        return self._SETTLE_FRAMES
+
+    def reset_state(self) -> None:
+        self._prev_mag = None
+        self._prev_sr = 0
+        self._flux_env = 0.0
 
     def _transient(self, chunk: AudioChunk) -> float:
         mag, _ = _masked_spectrum(chunk)
@@ -372,6 +426,12 @@ class TransientTask(ACEAudioTask):
         flux = float(np.sum(np.maximum(curr - prev, 0.0), dtype=np.float64))
         self._prev_mag = mag.copy()
         self._prev_sr = int(sr)
+
+        if _chunk_rms(chunk) < _SILENCE_RMS:
+            # The onset measure is relative, so a noise floor would read like music: below
+            # Loudness's floor it is silence. The quiet frame stays the baseline of the next.
+            self._flux_env = 0.0
+            return 0.0
 
         self._flux_env = (0.92 * float(self._flux_env)) + (0.08 * flux)
         env = max(float(self._flux_env), 1e-6)
@@ -399,102 +459,76 @@ def _balance(l_rms: float, r_rms: float) -> float:
     return float(np.clip((r_rms - l_rms) / (l_rms + r_rms + 1e-9), -1.0, 1.0))
 
 
-class StereoWidthTask(ACEAudioTask):
-    """Measure the stereo width of the audio chunk."""
-
-    def process(self, inputs):
-        chunk = _ensure_audio_chunk(inputs.get(0), self.block_size)
-        if _chunk_has_mask_constraints(chunk):
-            levels = _chunk_band_stereo_levels(chunk)
-            if levels is None:
-                return 0.0
-            _, _, mid_energy, side_energy = levels
-            total_energy = mid_energy + side_energy
-            if total_energy < 1e-20:
-                return 0.0
-            return float(np.clip(side_energy / total_energy, 0.0, 1.0))
-        _, stereo = _analysis_signals_normalized(chunk)
-        if stereo is None or stereo.shape[0] < 2:
+def stereo_width(chunk: AudioChunk) -> float:
+    """Side-to-total energy of the chunk (or of its band): 0 mono, 1 side only."""
+    if _chunk_has_mask_constraints(chunk):
+        levels = _chunk_band_stereo_levels(chunk)
+        if levels is None:
             return 0.0
-        left = stereo[0]
-        right = stereo[1]
-        mid = 0.5 * (left + right)
-        side = 0.5 * (left - right)
-        mid_energy = float(np.mean(mid * mid))
-        side_energy = float(np.mean(side * side))
+        _, _, mid_energy, side_energy = levels
         total_energy = mid_energy + side_energy
-        # side / (mid + side): 0 = mono, 1 = pure side.
         if total_energy < 1e-20:
             return 0.0
         return float(np.clip(side_energy / total_energy, 0.0, 1.0))
+    _, stereo = _analysis_signals_normalized(chunk)
+    if stereo is None or stereo.shape[0] < 2:
+        return 0.0
+    left = stereo[0]
+    right = stereo[1]
+    mid = 0.5 * (left + right)
+    side = 0.5 * (left - right)
+    mid_energy = float(np.mean(mid * mid))
+    side_energy = float(np.mean(side * side))
+    total_energy = mid_energy + side_energy
+    # side / (mid + side): 0 = mono, 1 = pure side.
+    if total_energy < 1e-20:
+        return 0.0
+    return float(np.clip(side_energy / total_energy, 0.0, 1.0))
 
 
-class StereoBalanceTask(ACEAudioTask):
-    """Measure the left/right energy balance of the audio chunk."""
-
-    def process(self, inputs):
-        chunk = _ensure_audio_chunk(inputs.get(0), self.block_size)
-        if _chunk_has_mask_constraints(chunk):
-            levels = _chunk_band_stereo_levels(chunk)
-            if levels is None:
-                return 0.0
-            return _balance(math.sqrt(levels[0]), math.sqrt(levels[1]))
-        _, stereo = _analysis_signals_normalized(chunk)
-        if stereo is None or stereo.shape[0] < 2:
+def stereo_balance(chunk: AudioChunk) -> float:
+    """Left/right level balance of the chunk (or of its band): -1 left, 0 centre, 1 right."""
+    if _chunk_has_mask_constraints(chunk):
+        levels = _chunk_band_stereo_levels(chunk)
+        if levels is None:
             return 0.0
-        left = stereo[0]
-        right = stereo[1]
-        l_rms = _safe_rms(left)
-        r_rms = _safe_rms(right)
-        denom = l_rms + r_rms + 1e-9
-        return float(np.clip((r_rms - l_rms) / denom, -1.0, 1.0))
+        return _balance(math.sqrt(levels[0]), math.sqrt(levels[1]))
+    _, stereo = _analysis_signals_normalized(chunk)
+    if stereo is None or stereo.shape[0] < 2:
+        return 0.0
+    left = stereo[0]
+    right = stereo[1]
+    l_rms = _safe_rms(left)
+    r_rms = _safe_rms(right)
+    denom = l_rms + r_rms + 1e-9
+    return float(np.clip((r_rms - l_rms) / denom, -1.0, 1.0))
 
 
-class StereoVectorTask(ACEAudioTask):
-    """Time-domain vector summary of stereo energy and balance."""
+class StereoTask(ACEAudioTask):
+    """Where the sound is, whatever its volume: (Balance, Width), the node's two outputs."""
+
     def process(self, inputs):
         chunk = _ensure_audio_chunk(inputs.get(0), self.block_size)
-        if _chunk_has_mask_constraints(chunk):
-            levels = _chunk_band_stereo_levels(chunk)
-            if levels is None:
-                # Mono behind a splitter: both channels are the band's level.
-                level = float(chunk.get_feature("rms", lambda: _band_rms(chunk)))
-                return (level, level, 0.0)
-            l_rms, r_rms = math.sqrt(levels[0]), math.sqrt(levels[1])
-            return (l_rms, r_rms, _balance(l_rms, r_rms))
-        analysis_mono, stereo = _analysis_signals_normalized(chunk)
-        if stereo is not None and stereo.shape[0] >= 2:
-            left = stereo[0]
-            right = stereo[1]
-        else:
-            left = analysis_mono
-            right = analysis_mono
-
-        l_rms = _safe_rms(left)
-        r_rms = _safe_rms(right)
-        denom = l_rms + r_rms + 1e-9
-        balance = float(np.clip((r_rms - l_rms) / denom, -1.0, 1.0))
-        return (l_rms, r_rms, balance)
+        return (stereo_balance(chunk), stereo_width(chunk))
 
 
-
-# Stream node type -> {mode: task class}. Nodes without modes use the "" key.
+# Measure node type -> {mode: task class}. Nodes without modes use the "" key.
 _STREAM_TASKS: Dict[str, Dict[str, type]] = {
     "loudness": {"rms": RMSLoudnessTask, "lufs": LUFSTask, "peak": PeakTask},
-    "stereo": {"width": StereoWidthTask, "balance": StereoBalanceTask},
+    "stereo": {"": StereoTask},
     "brightness": {"": BrightnessTask},
-    "stereo_vector": {"": StereoVectorTask},
     "pitch": {"": PitchTask},
     "transient": {"": TransientTask},
 }
 
 
 def create_stream_task(node_id: str, node_type: str, params: Dict[str, Any], block_size: int) -> Optional[ACEAudioTask]:
-    """Task for a stream node, chosen by its type and mode."""
+    """Task for a measure node, chosen by its type and mode."""
     typ = str(node_type or "")
     by_mode = _STREAM_TASKS.get(typ)
     if not by_mode:
         return None
-    mode = resolve_node_mode("stream", typ, (params or {}).get("mode"))
+    category = next((cat for cat, kind_type in kinds_with_role(ROLE_MEASURE) if kind_type == typ), "")
+    mode = resolve_node_mode(category, typ, (params or {}).get("mode"))
     task_cls = by_mode.get(mode) or by_mode.get("") or next(iter(by_mode.values()))
     return task_cls(node_id, params, block_size)

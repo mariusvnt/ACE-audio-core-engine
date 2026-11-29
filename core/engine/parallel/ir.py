@@ -12,13 +12,14 @@ from ...tasks.chunk import SAMPLE_RATE
 from ...tasks.graph import ACEAudioGraph
 from ...tasks.source import SourceTask
 from ..compiler.signals import worker_params
+from ....vars import SOURCE_KIND, is_offload_candidate as registry_offload_candidate
 
 
 def is_offload_candidate(node: Optional[ACEAbstractNode]) -> bool:
     if node is None:
         return False
-    # Utilities stay on the main thread: a running sum must not jump when execution moves.
-    return str(getattr(node, "category", "") or "") == "stream"
+    mode = (getattr(node, "parameters", None) or {}).get("mode")
+    return registry_offload_candidate(str(getattr(node, "category", "") or ""), str(getattr(node, "type", "") or ""), mode)
 
 
 def sanitize(value: Any):
@@ -124,7 +125,7 @@ def _nodes_ir(graph, abstract_tree, node_ids, fps):
             "type": str(getattr(node, "type", "") or ""),
             "parameters": params,
         }
-        if node.category == "source_mngmt" and node.type == "src":
+        if (node.category, node.type) == SOURCE_KIND:
             source_ir[node_id] = _source_ir(graph, node_id)
     return nodes_ir, source_ir
 

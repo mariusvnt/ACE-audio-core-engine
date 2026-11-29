@@ -5,12 +5,16 @@ from ...nodes.identity import node_id as ace_node_id, parsed_node
 from ...nodes.source_nodes import node_source_id
 from ...core.engine.engine import ACEAudioEngine
 from ... import utils
-from ...vars import ACE_NODES, node_modes, resolve_node_mode
+from ...vars import (
+    ACE_NODES, PREVIEW_KIND, SOURCE_KIND, SPLITTER_KIND, mode_menu, node_description, node_is_native, node_modes,
+    resolve_node_mode,
+)
 from .splitter import _splitter_display_bounds, splitter_band_widths
 from ...nodes.split_freqs import split_freq_states
-from .helpers import _describe_node, _find_active_node_tree, _find_tree_node_by_ace_id, property_column, property_split_row
+from .helpers import _find_active_node_tree, _find_tree_node_by_ace_id, property_column, property_split_row
 from .sync import _resolve_ui_list_selected_node, is_setting_active_row, note_editor_active, reveal_operator, is_setting_source_row, source_for_row
 from ...nodes.modes import automatic_node_label
+from ...nodes.placement import menu_mode
 
 
 def _resolve_capture_node(context):
@@ -92,7 +96,7 @@ def rename_operator(node_id: str, value: str) -> str:
         return ""
     category, node_type = str(parsed.get("category", "")), str(parsed.get("type", ""))
     name = str(value or "").strip()
-    if (category, node_type) == ("source_mngmt", "src"):
+    if (category, node_type) == SOURCE_KIND:
         source = _source_for_node(node, bpy.context.scene)
         if source is not None and name:
             source.name = name
@@ -229,15 +233,11 @@ def _parsed_node_has_operator_settings(parsed) -> bool:
     if not parsed:
         return False
     key = (str(parsed.get("category", "") or ""), str(parsed.get("type", "") or ""))
-    if key == ("source_mngmt", "src"):
+    if key == SOURCE_KIND:
         return len(_source_choices()) > 1
-    if node_modes(*key):
+    if node_modes(*key) or node_is_native(*key):
         return True
-    return key in {
-        ("delta", "frequency_splitter"),
-        ("utilities", "preview_sink"),
-        ("utilities", "util_rolling_avg"),
-    }
+    return key in {SPLITTER_KIND, PREVIEW_KIND}
 
 
 def _selected_node_has_operator_settings(context) -> bool:
@@ -245,24 +245,106 @@ def _selected_node_has_operator_settings(context) -> bool:
     return bool(node and _parsed_node_has_operator_settings(parsed))
 
 
-def _selected_node_description(context) -> str:
+def _selected_node_description(context) -> list[str]:
+    """What each output of the selected operator gives, in its current mode."""
     node, parsed = _resolve_ui_list_selected_node(context)
     if node is None or not parsed:
-        return ""
+        return []
     category, node_type = str(parsed.get("category", "")), str(parsed.get("type", ""))
-    text = _describe_node(category, node_type)
-    mode = resolve_node_mode(category, node_type, node.get("ace_mode"))
-    for mode_id, label, desc in node_modes(category, node_type):
-        if mode_id == mode:
-            text = f"{text} {label}: {desc}"
-    return text.strip()
+    if mode_menu(category, node_type):
+        mode = menu_mode(node, category, node_type)
+    else:
+        mode = resolve_node_mode(category, node_type, node.get("ace_mode"))
+    return node_description(category, node_type, mode)
 
 
 def _draw_selected_operator(layout, context) -> None:
-    """Settings of the selected operator (it is renamed in the list itself)."""
+    """Settings of the selected operator (it is renamed in the list itself), and the links it ignores."""
     node, parsed = _resolve_ui_list_selected_node(context)
     if node is not None and _parsed_node_has_operator_settings(parsed):
         _draw_selected_node_operator_settings(layout, context)
+    if node is not None:
+        draw_sink_conflicts(layout, context, node)
+        draw_ignored_links(layout, context, ignored_links_into(node))
+    draw_other_conflicts(layout, context, node)
+
+
+def draw_other_conflicts(layout, context, shown, limit: int = 3) -> None:
+    """The other nodes whose uses write different values to one sink: select one to see why."""
+    from .instances import instance_report
+
+    tree = getattr(shown, "id_data", None)
+    with utils.logged_errors("selection.draw_other_conflicts"):
+        report = instance_report(ACEAudioEngine.get_instance(context.scene))
+        others = [d for d in report if d.conflicts and not (
+            shown is not None and d.tree_name == getattr(tree, "name", None) and d.node_name == shown.name)]
+        if not others:
+            return
+        col = layout.column(align=True)
+        for definition in others[:limit]:
+            row = col.row()
+            row.alert = True
+            row.label(text=f"{definition.node_name} ({definition.tree_name}): uses write different values", icon="ERROR")
+        if len(others) > limit:
+            col.label(text=f"and {len(others) - limit} more: the console lists them")
+
+
+def sink_conflicts_of(node) -> list:
+    """The sink conflicts *node* takes part in: its uses compute different values for one sink name."""
+    from .instances import instance_report
+
+    tree = getattr(node, "id_data", None)
+    with utils.logged_errors("selection.sink_conflicts_of"):
+        for definition in instance_report(ACEAudioEngine.get_instance(bpy_context().scene)):
+            if definition.tree_name == getattr(tree, "name", None) and definition.node_name == node.name:
+                return list(definition.conflicts)
+    return []
+
+
+def draw_sink_conflicts(layout, context, node) -> None:
+    """A warning per sink name the node's uses compute different values for: one use keeps it."""
+    for conflict in sink_conflicts_of(node):
+        box = layout.box()
+        head = box.row()
+        head.alert = True
+        head.label(text=f"'{conflict.get('sink_name', '')}' gets different values", icon="ERROR")
+        _draw_selected_node_description(
+            box, context,
+            "This node is used in several places that compute different values (other parameters, "
+            "or another band), but they write one attribute: only one use reaches it. Give each "
+            "place its own copy of the node.",
+        )
+
+
+def ignored_links_into(node) -> list:
+    """The links into *node* that ACE ignores, read from its tree's definition."""
+    from ...nodes.definitions import definition
+
+    from ...nodes.identity import tree_key
+
+    tree = getattr(node, "id_data", None)
+    if tree is None:
+        return []
+    with utils.logged_errors("selection.ignored_links_into"):
+        items = [item for item in definition(tree).ignored if item.node_name == node.name]
+        # A shader controller's links are judged by its Geometry Nodes copy (nodes/shader/mirror.py).
+        engine = ACEAudioEngine.get_instance(bpy_context().scene)
+        for item in (getattr(engine, "ignored_links", None) or {}).get(tree_key(tree), []):
+            if item.node_name == node.name and item not in items:
+                items.append(item)
+        return items
+    return []
+
+
+def draw_ignored_links(layout, context, items, show_node: bool = False) -> None:
+    """One box per ignored link: the input, where it comes from, and why ACE ignores it."""
+    for item in items:
+        box = layout.box()
+        head = box.row()
+        head.alert = True
+        title = f"{item.node_name}: {item.input_name}" if show_node else item.input_name
+        head.label(text=f"{title} ← {item.from_node} (link ignored)", icon="ERROR")
+        _draw_selected_node_description(box, context, item.reason)
 
 
 # Gap at each cut, before UI scale. Blender truncates widths to whole pixels: 1 px at scale 1.
@@ -339,7 +421,7 @@ def _draw_selected_node_operator_settings(layout, context) -> bool:
 
     category = str(parsed.get("category", "") or "")
     node_type = str(parsed.get("type", "") or "")
-    if (category, node_type) == ("source_mngmt", "src"):
+    if (category, node_type) == SOURCE_KIND:
         drew_settings = True
         box = layout.box()
         box.label(text="Audio Source", icon="SOUND")
@@ -362,7 +444,11 @@ def _draw_selected_node_operator_settings(layout, context) -> bool:
             if sock.name == "Window (s)" and not sock.hide and not sock.is_linked:
                 property_column(box).prop(sock, "default_value", text=sock.name)
 
-    if parsed.get("category") == "delta" and parsed.get("type") == "frequency_splitter":
+    if node_is_native(category, node_type):
+        drew_settings = True
+        _draw_controller_settings(layout, node, category, node_type)
+
+    if (parsed.get("category"), parsed.get("type")) == SPLITTER_KIND:
         drew_settings = True
         box = layout.box()
         box.label(text="Frequency Splitter", icon="MOD_WAVE")
@@ -387,9 +473,12 @@ def _draw_selected_node_operator_settings(layout, context) -> bool:
                     field.prop(node, f"ace_split_freq_{idx + 1}", text="Hz" if unitless else "", slider=True)
                     continue
                 field.label(text="" if value is None else f"{value:.0f} Hz")
-                field.label(text="Linked", icon="LINKED")
+                if state == "ignored":
+                    field.label(text="Ignored", icon="ERROR")
+                else:
+                    field.label(text="Linked", icon="LINKED")
 
-    if parsed.get("category") == "utilities" and parsed.get("type") == "preview_sink":
+    if (parsed.get("category"), parsed.get("type")) == PREVIEW_KIND:
         drew_settings = True
         box = layout.box()
         box.label(text="Audio Preview", icon="PLAY_SOUND")
@@ -415,20 +504,23 @@ def _draw_selected_node_operator_settings(layout, context) -> bool:
                     icon="ERROR",
                 )
 
-    if parsed.get("category") == "utilities" and parsed.get("type") == "util_rolling_avg":
-        drew_settings = True
-        box = layout.box()
-        box.label(text="Rolling Average", icon="DRIVER")
-        frames_sock = next(
-            (sock for sock in getattr(node, "inputs", []) if getattr(sock, "name", "") == "Window"),
-            None,
-        )
-        if frames_sock is not None:
-            property_column(box).prop(frames_sock, "default_value", text="Window")
-        else:
-            box.label(text="Window input is unavailable.", icon="INFO")
-
     return drew_settings
+
+
+def _draw_controller_settings(layout, node, category: str, node_type: str) -> None:
+    """A controller's inputs as the node shows them: its Mode as buttons, then the inputs that mode uses."""
+    box = layout.box()
+    box.label(text=str(ACE_NODES[category]["nodes"][node_type]["label"]), icon="DRIVER")
+    col = property_column(box)
+    for sock in node.inputs:
+        if sock.hide or not sock.enabled or not hasattr(sock, "default_value"):
+            continue
+        if sock.is_linked:
+            property_split_row(col, sock.name).label(text="Linked", icon="LINKED")
+        elif sock.type == "MENU":
+            property_split_row(col, sock.name).prop(sock, "default_value", expand=True)
+        else:
+            col.prop(sock, "default_value", text=sock.name)
 
 
 def _draw_selected_node_description(layout, context, description: str):
@@ -444,27 +536,59 @@ def _draw_selected_node_description(layout, context, description: str):
         column.label(text=line)
 
 
+def _bake_view(context, source):
+    """The source's store (its bake, or a live input's take) and the outputs it misses; (None, [])."""
+    engine = ACEAudioEngine.get_instance(context.scene)
+    uid = str(getattr(source, "stable_id", "") or "")
+    view = engine.bake.store.read(uid) if engine is not None and uid else None
+    if view is None:
+        return None, []
+    graph = engine.graphs.get(uid)
+    outputs = list(getattr(graph, "output_attr_keys", []) or []) if graph is not None else []
+    return view, [key for key in outputs if key not in view.series]
+
+
+def _draw_baked_frames(layout, view, missing, what="Baked"):
+    layout.label(text=f"{what} frames: {view.frame_start} - {view.frame_end}", icon="CHECKMARK")
+    if missing:
+        row = layout.row()
+        row.alert = True
+        row.label(text="Outdated", icon="ERROR")  # outputs changed since the bake play live
+
+
+def _draw_take(layout, context, source):
+    """A live input's take: whether a render reads it, and the frames it covers."""
+    view, missing = _bake_view(context, source)
+    if view is None or view.origin != "take":
+        return
+    use = bool(source.get("ace_bake_use", False))
+    row = layout.row(align=True)
+    row.operator("audiocore.toggle_source_bake", text="Using Take" if use else "Live (Use Take)",
+                 icon="CHECKBOX_HLT" if use else "CHECKBOX_DEHLT", depress=use)
+    row.operator("audiocore.clear_source_bake", text="Clear Take", icon="TRASH")
+    _draw_baked_frames(layout, view, missing, what="Take")
+
+
 def _draw_bake_controls(layout, context):
     from ...utils import _get_active_source
 
     _, active_source = _get_active_source(context)
     if not active_source:
         return
-
-    row = layout.row()
-    row.enabled = getattr(active_source, "source_type", "") == 'FILE'
-    row.operator("audiocore.bake_active_source", icon="FILE_TICK", text="Bake Active Source")
-    if not row.enabled:
+    if getattr(active_source, "source_type", "") != 'FILE':
+        _draw_take(layout, context, active_source)  # a live input: its take, if one was recorded
         return
+
+    row = layout.row(align=True)
+    row.operator("audiocore.bake_active_source", icon="FILE_TICK", text="Bake")
+    row.operator("audiocore.clear_source_bake", icon="TRASH", text="Clear Bake")  # disabled with no bake
 
     try:
         status = str(active_source.get("ace_bake_status", "") or "")
     except Exception as exc:
         utils.note_swallowed("selection._draw_bake_controls", exc)
         status = ""
-    if not status:
-        layout.label(text="Bake stream outputs over the scene frame range.", icon="INFO")
-        return
+    view, missing = _bake_view(context, active_source)
     if status in {"failed", "error"}:
         err = ""
         try:
@@ -475,10 +599,8 @@ def _draw_bake_controls(layout, context):
         warn = layout.row()
         warn.alert = True
         warn.label(text=f"Bake failed: {err or 'Unknown error'}", icon="ERROR")
-    elif status in {"ready", "done"}:
-        start = int(active_source.get("ace_bake_frame_start", 0))
-        end = int(active_source.get("ace_bake_frame_end", -1))
-        layout.label(text=f"Bake ready: frames {start} -> {end}", icon="CHECKMARK")
+    elif status != "baking" and view is not None:
+        _draw_baked_frames(layout, view, missing)
     elif status == "baking":
         progress = 0.0
         try:

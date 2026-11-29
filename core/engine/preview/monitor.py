@@ -48,7 +48,6 @@ class _ACEPreviewAudioMonitor:
         self._preview_prepare_drops = 0
         self._preview_prepare_drop_frames = 0
         self._last_callback_ts = 0.0
-        self._last_push_ts = 0.0
         self._preview_consecutive_errors: int = 0
         self._preview_error_threshold: int = 5
         self._analysis_block_size_hint: int = 0
@@ -365,7 +364,6 @@ class _ACEPreviewAudioMonitor:
         with self._lock:
             self._preview_push_count += 1
             self._preview_push_frames += int(arr.shape[0] or 0)
-            self._last_push_ts = time.perf_counter()
             latency_ms = float(getattr(chunk, "latency_ms", 0.0) or 0.0)
             if latency_ms > 0.0:
                 self._preview_latency_ms.append(latency_ms)
@@ -425,58 +423,6 @@ class _ACEPreviewAudioMonitor:
                 self._preview_prepare_drop_frames = 0
             return snapshot
 
-    def current_snapshot(self) -> Dict[str, float]:
-        """Return a real-time latency snapshot for the N-panel live display."""
-        now_ts = time.perf_counter()
-        feeder_frames = int(self._feeder.buffered_frame_count())
-        with self._prepare_condition:
-            prepare_payloads = tuple(self._prepare_queue)
-        prepare_frames = sum(
-            max(self._chunk_frame_count(payload.get("chunk")), 0)
-            for payload in prepare_payloads
-            if payload is not None
-        )
-        with self._lock:
-            sample_rate = int(self._sample_rate or 0)
-            ring_frames = int(self._ring_frames or 0)
-            latest_latency_ms = (
-                float(self._preview_latency_ms[-1])
-                if self._preview_latency_ms
-                else 0.0
-            )
-            latest_callback_ms = (
-                float(self._preview_callback_ts[-1] * 1000.0)
-                if self._preview_callback_ts
-                else 0.0
-            )
-            last_push_ts = float(self._last_push_ts or 0.0)
-
-        total_buffered_frames = max(ring_frames, 0) + max(feeder_frames, 0) + max(prepare_frames, 0)
-        preview_is_active = bool(
-            total_buffered_frames > 0
-            or (last_push_ts > 0.0 and (now_ts - last_push_ts) <= 1.0)
-        )
-        output_buffer_ms = 0.0
-        if preview_is_active and sample_rate > 0:
-            # Report backlog above the steady-state headroom only.
-            scene_fps = max(float(self._scene_fps), 1.0)
-            rt_frames = max(int(round(float(sample_rate) / scene_fps)), 1)
-            healthy_ring_frames = int(
-                max(float(self._max_ring_frames) * float(_ACEPreviewFeeder._TARGET_FILL), 0.0)
-            )
-            healthy_feeder_frames = max(
-                rt_frames * int(max(_ACEPreviewFeeder._PREFILL_RT_FRAMES, 1)),
-                int(self._block_size) * 2,
-            )
-            healthy_buffer_frames = max(healthy_ring_frames + healthy_feeder_frames, 0)
-            excess_buffer_frames = max(total_buffered_frames - healthy_buffer_frames, 0)
-            output_buffer_ms = float(excess_buffer_frames / float(sample_rate) * 1000.0)
-        return {
-            "preview_branch_latency_ms": float(latest_latency_ms if preview_is_active else 0.0),
-            "preview_output_buffer_ms": float(output_buffer_ms),
-            "preview_callback_ms": float(latest_callback_ms if preview_is_active else 0.0),
-        }
-
     def clear(self):
         """Discard all queued and buffered audio (called on seek or scrub)."""
         with self._prepare_condition:
@@ -486,7 +432,6 @@ class _ACEPreviewAudioMonitor:
             self._ring.clear()
             self._ring_frames = 0
             self._last_callback_ts = 0.0
-            self._last_push_ts = 0.0
 
     def _close_stream_only(self):
         """Stop the feeder and hardware stream without touching the prepare thread."""
@@ -497,7 +442,6 @@ class _ACEPreviewAudioMonitor:
             self._ring.clear()
             self._ring_frames = 0
             self._last_callback_ts = 0.0
-            self._last_push_ts = 0.0
         if self._stream is not None:
             with utils.logged_errors("monitor._ACEPreviewAudioMonitor._close_stream_only"):
                 self._stream.stop()

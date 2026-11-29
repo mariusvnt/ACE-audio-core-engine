@@ -7,14 +7,16 @@ from bpy_extras.io_utils import ImportHelper                                    
 from ..core.id_management import ACEIdManager
 from ..nodes.dynamic_audio_operators import ACESplitterManager
 from ..nodes.split_freqs import sort_all_split_freqs, sort_split_freqs
+from ..nodes import source_menu
 from ..nodes.source_nodes import set_node_source
 from ..nodes.identity import find_node, node_id as ace_node_id, parsed_node
 from ..nodes.modes import apply_node_mode
-from ..vars import node_modes
+from ..vars import PREVIEW_KIND, SOURCE_KIND, SPLITTER_KIND, node_modes
 from .. import utils
 from ..core.engine.engine import ACEAudioEngine
 from ..core.input.reception import AudioReception, build_live_flow_identifier
 from ..core.proxy.manager import ACEProxyManager
+from ..core import sequencer
 def _supported_audio_filter_glob() -> str:
     with utils.logged_errors("n_panel_operators._supported_audio_filter_glob"):
         glob = AudioReception.supported_file_filter_glob()
@@ -101,6 +103,8 @@ def _refresh_source_list(scene) -> None:
     from .panel.sync import _sync_source_rows
     with utils.logged_errors("n_panel_operators._refresh_source_list"):
         _sync_source_rows(scene)
+    with utils.logged_errors("n_panel_operators._refresh_source_list#menus"):
+        source_menu.sync_all(scene)  # the Source nodes' dropdowns list the sources
 
 
 class ACE_OT_reset_audio_engine(bpy.types.Operator):
@@ -252,6 +256,8 @@ class ACE_OT_remove_audio_source(bpy.types.Operator):
         src_uid = getattr(source, "stable_id", "") or ""
 
         ACEProxyManager.delete_proxy_for_source(source)
+        with utils.logged_errors("n_panel_operators.ACE_OT_remove_audio_source.execute#strip"):
+            sequencer.remove_strips(context.scene, src_uid)
 
         ace.audio_sources.remove(idx)
 
@@ -260,17 +266,90 @@ class ACE_OT_remove_audio_source(bpy.types.Operator):
 
         engine = ACEAudioEngine.get_instance(context.scene)
         if engine:
-            # Free this source's bake cache now instead of at the next compile.
+            # The source's bake goes with it.
             if src_uid:
-                entry = engine.bake._bake_cache.pop(src_uid, None)
-                if isinstance(entry, dict):
-                    with utils.logged_errors("n_panel_operators.ACE_OT_remove_audio_source.execute#3"):
-                        engine.bake._cleanup_bake_entry(entry)
+                with utils.logged_errors("n_panel_operators.ACE_OT_remove_audio_source.execute#3"):
+                    engine.bake.store.clear(src_uid)
             engine._shutdown_graphs()
 
         _refresh_source_list(context.scene)
         return {'FINISHED'}
     
+
+def _active_file_source(context):
+    """The active source when it is a file source with a readable file; None otherwise."""
+    _ace, source = utils._get_active_source(context)
+    if source is None or str(getattr(source, "source_type", "") or "") != "FILE":
+        return None
+    if not str(getattr(source, "filepath", "") or "").strip() or str(getattr(source, "ace_source_error", "") or ""):
+        return None
+    return source
+
+
+def _recompile(context) -> None:
+    engine = ACEAudioEngine.get_instance(context.scene)
+    if engine is not None:
+        engine.request_recompile(None)
+
+
+class ACE_OT_add_source_strip(bpy.types.Operator):
+    """Add the file to the Video Sequencer at the scene's first frame, where ACE reads it, so Blender plays it and renders it into videos"""
+    bl_idname = "audiocore.add_source_strip"
+    bl_label = "Add to Sequencer"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        source = _active_file_source(context)
+        return source is not None and sequencer.strip_for_source(context.scene, source.stable_id) is None
+
+    def execute(self, context):
+        source = _active_file_source(context)
+        strip = sequencer.add_strip(context.scene, source) if source is not None else None
+        if strip is None:
+            self.report({'WARNING'}, "The source has no file to add")
+            return {'CANCELLED'}
+        _recompile(context)  # ACE no longer previews this source raw: Blender plays it
+        return {'FINISHED'}
+
+
+class ACE_OT_remove_source_strip(bpy.types.Operator):
+    """Remove the source's sound strip from the Video Sequencer"""
+    bl_idname = "audiocore.remove_source_strip"
+    bl_label = "Remove from Sequencer"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        _ace, source = utils._get_active_source(context)
+        return source is not None and sequencer.strip_for_source(context.scene, source.stable_id) is not None
+
+    def execute(self, context):
+        _ace, source = utils._get_active_source(context)
+        if source is None or not sequencer.remove_strips(context.scene, source.stable_id):
+            return {'CANCELLED'}
+        _recompile(context)
+        return {'FINISHED'}
+
+
+class ACE_OT_snap_source_strip(bpy.types.Operator):
+    """Move the strip's sound back to the scene's first frame, where ACE reads the file"""
+    bl_idname = "audiocore.snap_source_strip"
+    bl_label = "Snap Back"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        _ace, source = utils._get_active_source(context)
+        strip = sequencer.strip_for_source(context.scene, source.stable_id) if source is not None else None
+        return strip is not None and sequencer.misalignment(strip, context.scene) is not None
+
+    def execute(self, context):
+        _ace, source = utils._get_active_source(context)
+        for strip in sequencer.strips_for_source(context.scene, source.stable_id):
+            sequencer.snap_back(strip, context.scene)
+        return {'FINISHED'}
+
 
 class ACE_OT_update_splitter_bands(bpy.types.Operator):
     bl_idname = "ace.update_splitter_bands"
@@ -280,7 +359,7 @@ class ACE_OT_update_splitter_bands(bpy.types.Operator):
     
     def execute(self, context):
         node, parsed = _resolve_panel_selected_node(context)
-        is_splitter = bool(parsed and parsed.get("category") == "delta" and parsed.get("type") == "frequency_splitter")
+        is_splitter = bool(parsed and (parsed.get("category"), parsed.get("type")) == SPLITTER_KIND)
         if not node or not is_splitter:
             return {'CANCELLED'}
         current = node.get('ace_band_count', 2)
@@ -332,7 +411,7 @@ class ACE_OT_even_splitter_freqs(bpy.types.Operator):
 
     def execute(self, context):
         node, parsed = _resolve_panel_selected_node(context)
-        if not parsed or parsed.get("category") != "delta" or parsed.get("type") != "frequency_splitter":
+        if not parsed or (parsed.get("category"), parsed.get("type")) != SPLITTER_KIND:
             return {'CANCELLED'}
 
         split_sockets = []
@@ -475,9 +554,9 @@ class ACE_OT_toggle_operator_branch(bpy.types.Operator):
 
 
 class ACE_OT_detect_source_tempo_meter(bpy.types.Operator):
-    """Queue non-blocking BPM / beats-per-bar detection for the active file source."""
+    """Detect the active file's BPM, beats per bar and first downbeat, in the background, and fill them in"""
     bl_idname = "audiocore.detect_source_tempo_meter"
-    bl_label = "Auto Detect BPM / BPB"
+    bl_label = "Detect Features"
     bl_options = {'INTERNAL'}
 
     @classmethod
@@ -535,7 +614,7 @@ class ACE_OT_set_node_source(bpy.types.Operator):
 
     def execute(self, context):
         node, parsed = _resolve_panel_selected_node(context)
-        if not parsed or parsed.get("category") != "source_mngmt" or parsed.get("type") != "src":
+        if not parsed or (parsed.get("category"), parsed.get("type")) != SOURCE_KIND:
             return {'CANCELLED'}
         project = context.scene.audiocore
         for index, source in enumerate(project.audio_sources):
@@ -566,7 +645,7 @@ class ACE_OT_toggle_preview_sink(bpy.types.Operator):
 
     def execute(self, context):
         node, parsed = _resolve_panel_selected_node(context)
-        is_preview_sink = bool(parsed and parsed.get("category") == "utilities" and parsed.get("type") == "preview_sink")
+        is_preview_sink = bool(parsed and (parsed.get("category"), parsed.get("type")) == PREVIEW_KIND)
         if not is_preview_sink:
             self.report({'ERROR'}, "Selected node is not an ACE Audio Preview.")
             return {'CANCELLED'}
@@ -638,6 +717,9 @@ class ACE_OT_bake_active_source(bpy.types.Operator):
     def modal(self, context, event):
         if event.type != 'TIMER':
             return {'PASS_THROUGH'}
+        if utils.interface_locked():
+            # A render or a bake owns the data: the finished bake is laid out after it.
+            return {'PASS_THROUGH'}
 
         engine = ACEAudioEngine.ensure_instance(context.scene)
         with utils.logged_errors("n_panel_operators.ACE_OT_bake_active_source.modal"):
@@ -705,11 +787,139 @@ class ACE_OT_bake_active_source(bpy.types.Operator):
     def cancel(self, context):
         self._finish_modal(context)
 
+def _active_file_source(context):
+    from ..utils import _get_active_source
+
+    _, source = _get_active_source(context)
+    return source if source is not None and getattr(source, "source_type", "") == 'FILE' else None
+
+
+def _active_baked_source(context):
+    """The active source when it has a bake: a file source's, or a live input's take."""
+    from ..core.bake_store import store_name
+    from ..utils import _get_active_source
+
+    _, source = _get_active_source(context)
+    if source is None or bpy.data.meshes.get(store_name(str(source.stable_id))) is None:
+        return None
+    return source
+
+
+class ACE_OT_clear_source_bake(bpy.types.Operator):
+    """Delete the active source's bake: its outputs are computed live again."""
+    bl_idname = "audiocore.clear_source_bake"
+    bl_label = "Clear Bake"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return _active_baked_source(context) is not None
+
+    def execute(self, context):
+        source = _active_baked_source(context)
+        engine = ACEAudioEngine.ensure_instance(context.scene)
+        engine.bake.clear_source(str(source.stable_id))
+        source["ace_bake_status"] = ""
+        return {'FINISHED'}
+
+
+class ACE_OT_toggle_source_bake(bpy.types.Operator):
+    """Render the active live input from its take, or play it live while keeping the take."""
+    bl_idname = "audiocore.toggle_source_bake"
+    bl_label = "Use Take"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        # A file source always reads its bake: only a live input's take is switched.
+        source = _active_baked_source(context)
+        return source is not None and getattr(source, "source_type", "") == 'LIVE'
+
+    def execute(self, context):
+        source = _active_baked_source(context)
+        source["ace_bake_use"] = not bool(source.get("ace_bake_use", False))
+        engine = ACEAudioEngine.ensure_instance(context.scene)
+        engine.bake.layout()
+        return {'FINISHED'}
+
+
+class ACE_OT_live_start(bpy.types.Operator):
+    """Start a live session: playback that never drops or wraps a frame, until you stop it."""
+    bl_idname = "audiocore.live_start"
+    bl_label = "Go Live"
+    bl_options = {'REGISTER'}
+
+    from_start: bpy.props.BoolProperty(  # type: ignore
+        name="From the Start",
+        description="Start at the scene's first frame, where simulations reset; otherwise continue from the current frame",
+        default=True,
+    )
+    disable_simulation_cache: bpy.props.BoolProperty(  # type: ignore
+        name="No Simulation Cache",
+        description="Do not keep simulated frames in memory during the session (restored after)",
+        default=True,
+    )
+    record: bpy.props.BoolProperty(  # type: ignore
+        name="Record a Take",
+        description="Record the live inputs to WAV files and the values shown on each frame, to render the show later",
+        default=False,
+    )
+    solid_viewports: bpy.props.BoolProperty(  # type: ignore
+        name="Solid 3D Views",
+        description="Drop the 3D views to solid shading during the session, to leave the GPU to the show (restored after)",
+        default=False,
+    )
+
+    @classmethod
+    def poll(cls, context):
+        engine = ACEAudioEngine.get_instance(context.scene)
+        return engine is None or engine.live_session is None
+
+    def invoke(self, context, _event):
+        """From the panel: the options are the ones it shows (the engine settings' live_*)."""
+        settings = getattr(getattr(context.scene, "audiocore", None), "engine_settings", None)
+        if settings is not None:
+            self.from_start = settings.live_from_start
+            self.disable_simulation_cache = settings.live_disable_simulation_cache
+            self.record = settings.live_record
+            self.solid_viewports = settings.live_solid_viewports
+        return self.execute(context)
+
+    def execute(self, context):
+        from ..core import live
+
+        engine = ACEAudioEngine.ensure_instance(context.scene)
+        live.start(engine, context.scene, from_start=self.from_start, record=self.record,
+                   disable_simulation_cache=self.disable_simulation_cache, solid_viewports=self.solid_viewports)
+        return {'FINISHED'}
+
+
+class ACE_OT_live_stop(bpy.types.Operator):
+    """End the live session and restore the scene's playback settings."""
+    bl_idname = "audiocore.live_stop"
+    bl_label = "Stop Live"
+    bl_options = {'REGISTER'}
+
+    @classmethod
+    def poll(cls, context):
+        engine = ACEAudioEngine.get_instance(context.scene)
+        return engine is not None and engine.live_session is not None
+
+    def execute(self, context):
+        from ..core import live
+
+        live.stop(ACEAudioEngine.get_instance(context.scene), context.scene)
+        return {'FINISHED'}
+
+
 classes = (
     ACE_OT_reset_audio_engine,
     ACE_OT_add_audio_sources_from_files,
     ACE_OT_add_audio_source,
     ACE_OT_remove_audio_source,
+    ACE_OT_add_source_strip,
+    ACE_OT_remove_source_strip,
+    ACE_OT_snap_source_strip,
     ACE_OT_update_splitter_bands,
     ACE_OT_even_splitter_freqs,
     ACE_OT_sort_split_freqs_on_release,
@@ -720,6 +930,10 @@ classes = (
     ACE_OT_set_node_source,
     ACE_OT_toggle_preview_sink,
     ACE_OT_bake_active_source,
+    ACE_OT_clear_source_bake,
+    ACE_OT_live_start,
+    ACE_OT_live_stop,
+    ACE_OT_toggle_source_bake,
 )
 
 def register():

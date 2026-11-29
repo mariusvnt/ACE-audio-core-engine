@@ -4,11 +4,14 @@ from dataclasses import dataclass, field
 import time
 from typing import Any, Dict, Optional
 from .... import utils
+from ...clock import Clock, Method, current_clock, method_for
+from ...live import MAX_FRAME as LIVE_LAST_FRAME
 from ...tasks.chunk import AudioChunk, SAMPLE_RATE
 from ...tasks.preview import PreviewSinkTask
 from ...tasks.source import SourceTask
 from .block_size import BlockSizing
 from .evaluation import GraphEvaluation
+from ....vars import PREVIEW_KIND, writes_values
 
 
 @dataclass
@@ -27,6 +30,9 @@ class _FrameContext:
     preview_chunks: list = field(default_factory=list)
     geometry_proxy_names: set = field(default_factory=set)
     preview_pushed: bool = False
+    clock: Clock = Clock.TIMELINE
+
+
 class FrameRunner(BlockSizing, GraphEvaluation):
     """Per-frame execution: block sizing, graph evaluation, preview and sink writes."""
 
@@ -45,14 +51,16 @@ class FrameRunner(BlockSizing, GraphEvaluation):
 
     def execute_next_frame(self, scene, force: bool = False):
         """Evaluate all graphs for the current scene frame and write results to their sinks."""
-        utils.assert_main_thread("execute_next_frame")
+        utils.assert_main_thread("execute_next_frame", job_thread_ok=True)
+        started = time.perf_counter()
         clock = self._start_frame(scene, force)
         if clock is None:
             return
         fps, delta_frames = clock
-        if self._sync_runtime_inputs(scene):
+        if self._sync_runtime_inputs(scene) and current_clock(self.engine) is not Clock.RENDER:
             # Freshly compiled this frame: give Geometry Nodes one clean cycle
-            # with the new graph before values are pushed into it.
+            # with the new graph before values are pushed into it. A rendered frame
+            # gets its values anyway: it is evaluated once.
             return
         ctx = self._frame_context(scene, fps, delta_frames)
         if ctx is None:
@@ -64,7 +72,7 @@ class FrameRunner(BlockSizing, GraphEvaluation):
         finally:
             if ctx.geometry_proxy_names:
                 self.engine.diagnostics._mark_geometry_eval_pending(scene, proxy_names=ctx.geometry_proxy_names)
-            self.engine.diagnostics._perf_finalize_frame()
+            self.engine.diagnostics._perf_finalize_frame(time.perf_counter() - started)
 
     def _start_frame(self, scene, force):
         """Apply the frame guards and advance the clock; None means skip this frame."""
@@ -81,21 +89,28 @@ class FrameRunner(BlockSizing, GraphEvaluation):
                 min_interval=5.0,
             )
             return
-        # Flush async bake progress and completions.
-        self.engine.bake.flush_bake_results()
-        if self.engine.bake._bake_jobs:
-            # Bake worker evaluates the live graph/task set; suspend frame-runtime
-            # evaluation while a bake is active to avoid cross-thread task mutation.
-            utils.log_throttled(
-                "bake_runtime_pause",
-                "ACE runtime graph evaluation paused while offline bake is active.",
-                "INFO",
-                min_interval=2.0,
-            )
-            return
+        # Flush async bake progress and completions. A bake runs on its own copy of the
+        # tasks, so playback goes on meanwhile. A finished bake lays its store out and bakes
+        # the controllers: main thread only, never on a job's.
+        if utils.is_main_thread():
+            self.engine.bake.flush_bake_results()
         scene_frame = getattr(scene, "frame_current", None)
         if scene_frame is None:
             scene_frame = self.engine.current_frame + 1
+        frame_clock = current_clock(self.engine)
+        if frame_clock is Clock.RENDER:
+            # render_pre, frame_change_pre and frame_change_post all ask for the rendered
+            # frame: it is computed once, so stateful nodes step once per frame.
+            if int(scene_frame) in self.engine.render_frames_done:
+                return
+            self.engine.render_frames_done.add(int(scene_frame))
+        elif frame_clock is Clock.LIVE and int(scene_frame) != int(self.engine.last_scene_frame):
+            session = self.engine.live_session
+            session.on_frame(int(scene_frame))
+            if int(scene_frame) >= LIVE_LAST_FRAME:
+                from ...live import stop as stop_live
+
+                stop_live(self.engine, scene)  # the end of the longest range: stop cleanly
 
         prev_scene_frame = int(self.engine.last_scene_frame)
         if (
@@ -136,6 +151,10 @@ class FrameRunner(BlockSizing, GraphEvaluation):
         with utils.logged_errors("runner.FrameRunner._sync_runtime_inputs#driven"):
             from ....nodes.split_freqs import refresh_driven_splits
             refresh_driven_splits(self.engine.graphs.values(), scene)
+        if not utils.is_main_thread():
+            # A job's thread (a render, a native bake) writes values only: the probes write the
+            # sources, and a compile builds proxies and node groups, so they wait for the main thread.
+            return False
 
         # Flush background probe results before the compile so native_sample_rate
         # is populated for any sources whose probe thread has just completed.
@@ -167,6 +186,13 @@ class FrameRunner(BlockSizing, GraphEvaluation):
             parallel_pool_ready = self.engine.parallel.ensure_pool(scene)
         elif self.engine.parallel.pool.executor is not None:
             self.engine.parallel.shutdown_pool()
+        frame_clock = current_clock(self.engine)
+        if frame_clock is Clock.RENDER or not self.engine._is_timeline_moving():
+            # A rendered frame, or one set on its own (a jump, a script's frame_set, a native
+            # bake stepping its frames), is computed here and now: worker values come a frame
+            # or more late. Workers serve playback and scrubbing.
+            parallel_mode = "off"
+            parallel_pool_ready = False
 
         # Keep the preview feeder's drift-correction in sync with the scene fps.
         with utils.logged_errors("runner.FrameRunner._frame_context"):
@@ -220,6 +246,7 @@ class FrameRunner(BlockSizing, GraphEvaluation):
             preview_block_size=preview_block_size,
             preview_chunks=preview_chunks,
             geometry_proxy_names=geometry_proxy_names,
+            clock=frame_clock,
         )
 
     def _run_graph(self, scene, graph, ctx):
@@ -229,15 +256,28 @@ class FrameRunner(BlockSizing, GraphEvaluation):
             return
         self._sync_graph_schema(graph, graph_key, ctx)
         if self._write_baked_results(graph, graph_key, ctx):
+            if ctx.preview_eval_due and self._graph_previews(graph):
+                # Every value is baked, but the preview is audio: its branch runs on its own.
+                self._collect_graph_preview(graph, ctx)
+            return
+        source_type = str(getattr(getattr(graph, "source_context", None), "source_type", "") or "")
+        if method_for(source_type, ctx.clock, baked=False) is Method.HOLD:
+            # Nothing to compute a value from (a live input in a render): hold the outputs at 0.
+            held = {key: self._zero_value_for_attr(key) for key in graph.output_attr_keys}
+            self._commit_graph_results(graph, graph_key, held, ctx)
             return
         if not self._graph_sources_ready(graph, graph_key):
             return
+        self._settle_after_seek(graph, ctx)
         results = self._compute_graph_results(scene, graph, graph_key, source_tasks, ctx)
         if ctx.preview_eval_due:
             # After the main evaluation, so FILE-source prefetch has the full
             # frame interval to fill.
             self._collect_graph_preview(graph, ctx)
         self._commit_graph_results(graph, graph_key, results, ctx)
+        recorder = getattr(getattr(self.engine, "live_session", None), "recorder", None)
+        if recorder is not None and ctx.clock is Clock.LIVE and source_type.upper() == "LIVE":
+            recorder.on_frame(str(getattr(graph, "source_uid", "") or graph_key), int(self.engine.current_frame), results)
 
     def _prepare_graph(self, scene, graph, ctx):
         """Set the graph's modes, pick its source tasks and adjust its block size."""
@@ -312,6 +352,67 @@ class FrameRunner(BlockSizing, GraphEvaluation):
                     continue
         return graph_key, source_tasks
 
+    # Longest replay after a seek: a node that needs more is close, not exact, until baked.
+    _SETTLE_CAP_S = 4.0
+
+    def _settle_after_seek(self, graph, ctx):
+        """After a seek, reset the stateful tasks and replay the frames before this one (ARCHITECTURE.md §3, Time).
+
+        A task "seeks" when the last frame it computed is not the previous one: a jump, a
+        rewind, or a new task started mid-timeline. The replay runs only the stateful tasks and
+        what feeds them, writes nothing, and starts no earlier than the scene's first frame,
+        where playback starts from fresh state too. A live input can't be replayed, and a task
+        that never forgets (a running sum) is left as it is.
+
+        A few frames skipped going forward (playback dropping frames under Sync to Audio) are
+        caught up instead: when every such task last computed the same frame, and the gap is no
+        longer than its settle, only the skipped frames run and nothing is reset. That is what
+        playing every frame computes, for less than a settle.
+        """
+        source_ctx = getattr(graph, "source_context", None)
+        if str(getattr(source_ctx, "source_type", "") or "").upper() == "LIVE":
+            return
+        frame = int(self.engine.current_frame)
+        fps = float(ctx.fps)
+        cap = int(self._SETTLE_CAP_S * max(fps, 1.0) + 0.999)
+        frame_start = frame
+        need = []
+        lasts = set()
+        longest = 0
+        catch_up = True
+        for node_id, task in graph.tasks.items():
+            settle = task.settle_frames(fps)
+            if settle is None or settle <= 0:
+                continue
+            last = int(getattr(task, "last_frame_processed", -1))
+            frame_start = int(getattr(task, "scene_frame_start", frame) or frame)
+            if last in (frame, frame - 1) or (last < 0 and frame <= frame_start):
+                continue
+            need.append(node_id)
+            lasts.add(last)
+            longest = max(longest, int(settle))
+            catch_up = catch_up and 0 <= last < frame - 1 and frame - 1 - last <= min(int(settle), cap)
+        if not need:
+            return
+        if catch_up and len(lasts) == 1:
+            first = next(iter(lasts)) + 1
+        else:
+            first = max(frame_start, frame - min(longest, cap))
+            for node_id in need:
+                graph.tasks[node_id].reset_state()
+        plan = self._graph_eval_plan_for_targets(graph, need)
+        sources = [graph.tasks[node_id] for node_id in plan if isinstance(graph.tasks.get(node_id), SourceTask)]
+        t0 = time.perf_counter()
+        for source in sources:
+            source.replaying = True
+        try:
+            for replay_frame in range(first, frame):
+                self._evaluate_graph_plan_iterative(graph, replay_frame, plan)
+        finally:
+            for source in sources:
+                source.replaying = False
+        self.engine.diagnostics._perf_add("dsp", time.perf_counter() - t0)
+
     def _ensure_graph_outputs(self, graph, graph_key, ctx):
         """Resolve the proxy and output keys, recovering them when missing; False skips the graph."""
         geometry_proxy_names = ctx.geometry_proxy_names
@@ -328,12 +429,7 @@ class FrameRunner(BlockSizing, GraphEvaluation):
                     node = self.engine.abstract_tree_ref.nodes.get(node_id)
                     if not node:
                         continue
-                    is_output_node = (
-                        node.category == 'stream'
-                        or (node.type == 'util_rolling_avg' and node.category == 'utilities')
-                        or (node.type == 'stream_accumulator' and node.category == 'utilities')
-                        or (node.category == 'utilities' and node.type == 'preview_sink')
-                    )
+                    is_output_node = writes_values(node.category, node.type) or (node.category, node.type) == PREVIEW_KIND
                     if not is_output_node:
                         continue
                     for out in getattr(node, "outputs", []) or []:
@@ -369,8 +465,8 @@ class FrameRunner(BlockSizing, GraphEvaluation):
                     min_interval=1.5,
                 )
             else:
-                if graph.preview_task_ids:
-                    return False
+                if graph.preview_task_ids or getattr(graph, "auto_preview_passthrough_specs", None):
+                    return True  # only previews: nothing to write, but the audio still plays
                 utils.log_throttled(
                     f"missing_keys:{graph_key}",
                     f"No output keys for source '{getattr(graph, 'source_uid', '')}'. Skipping write this frame.",
@@ -402,21 +498,18 @@ class FrameRunner(BlockSizing, GraphEvaluation):
             self.engine._last_attr_sync_frame[graph_key] = int(self.engine.current_frame)
 
     def _write_baked_results(self, graph, graph_key, ctx):
-        """Write baked values when the bake covers this frame; True means done."""
-        geometry_proxy_names = ctx.geometry_proxy_names
-        baked_results = self.engine.bake._get_baked_frame_results(graph, self.engine.current_frame)
-        if baked_results is not None:
-            try:
-                t0 = time.perf_counter()
-                self.engine.latest_values.update(baked_results)
-                touched = self.engine.writer.commit_results(graph, baked_results, active_keys=set(graph.output_attr_keys))
-                self.engine.diagnostics._perf_add("proxy_write", time.perf_counter() - t0)
-                if isinstance(touched, set):
-                    geometry_proxy_names.update({str(v) for v in touched if str(v)})
-            except Exception as e:
-                utils.log_throttled(f"attr_write_baked:{graph_key}", f"Baked attribute write failed for '{graph_key}': {e}", "ERROR", min_interval=2.0)
-            return True
-        return False
+        """Baked outputs are in Blender data already: note their values; True when every output is.
+
+        Blender reads them with no Python (core/bake_store.py), so nothing is written. The
+        outputs not baked are computed and written as usual.
+        """
+        baked = getattr(graph, "baked_attr_keys", None)
+        if not baked:
+            return False
+        values = self.engine.bake._get_baked_frame_results(graph, self.engine.current_frame)
+        if values:
+            self.engine.latest_values.update(values)
+        return set(graph.output_attr_keys) <= set(baked)
 
     def _graph_sources_ready(self, graph, graph_key):
         """False while a live source is not ready or a file source failed."""
@@ -552,20 +645,13 @@ class FrameRunner(BlockSizing, GraphEvaluation):
             auto_ids or (getattr(graph, "preview_task_ids", []) or [])
         )
         if (not manual_ids) and passthrough_specs:
-            # Prefer this frame's source chunk; evaluating late gives the prefetcher time to fill.
+            # Each tap reads the socket it is linked to: a task that ran this frame returns its
+            # cached output for it, and evaluating late gives the prefetcher time to fill.
             for src_task_id, src_sock_idx in passthrough_specs:
                 src_task = graph.tasks.get(str(src_task_id))
                 if not isinstance(src_task, SourceTask):
                     continue
-                raw_chunk = self.engine.preview._task_current_chunk_for_frame(src_task, self.engine.current_frame)
-                if raw_chunk is None:
-                    try:
-                        t0 = time.perf_counter()
-                        raw_chunk = src_task.get_output(self.engine.current_frame, int(src_sock_idx))
-                        self.engine.diagnostics._perf_add("preview", time.perf_counter() - t0)
-                    except Exception as exc:
-                        utils.note_swallowed("runner.FrameRunner._collect_graph_preview", exc)
-                        raw_chunk = None
+                raw_chunk = self._preview_input(src_task, int(src_sock_idx), "runner.FrameRunner._collect_graph_preview")
                 if raw_chunk is not None and self.engine.preview._chunk_is_unmasked_audio(raw_chunk):
                     # The whole frame of audio is pushed; the monitor's feeder paces it.
                     preview_chunks.append(raw_chunk)
@@ -583,30 +669,42 @@ class FrameRunner(BlockSizing, GraphEvaluation):
                 if upstream_task is None:
                     continue
                 sock_idx = int(getattr(conn, "socket_index", 0) or 0)
-                upstream_chunk = self.engine.preview._task_current_chunk_for_frame(
-                    upstream_task, self.engine.current_frame
-                )
-                if upstream_chunk is None:
-                    try:
-                        t0 = time.perf_counter()
-                        upstream_chunk = upstream_task.get_output(
-                            self.engine.current_frame, sock_idx
-                        )
-                        self.engine.diagnostics._perf_add("preview", time.perf_counter() - t0)
-                    except Exception as exc:
-                        utils.note_swallowed("runner.FrameRunner._collect_graph_preview#2", exc)
-                        upstream_chunk = None
+                # The linked socket: a splitter's band, not the first chunk of its outputs.
+                upstream_chunk = self._preview_input(upstream_task, sock_idx, "runner.FrameRunner._collect_graph_preview#2")
                 if upstream_chunk is not None:
                     if self.engine.preview._submit_preview_work(preview_task, upstream_chunk):
                         # Worker owns the push; mark preview as active so
                         # the monitor is not cleared this frame.
                         ctx.preview_pushed = True
 
+    @staticmethod
+    def _graph_previews(graph) -> bool:
+        """True when the graph has a preview sink or a passthrough tap."""
+        return bool(
+            getattr(graph, "preview_task_ids", None)
+            or getattr(graph, "manual_preview_task_ids", None)
+            or getattr(graph, "auto_preview_passthrough_specs", None)
+        )
+
+    def _preview_input(self, task, socket_idx: int, where: str):
+        """The output of *task* on *socket_idx* for this frame; None when it fails."""
+        try:
+            t0 = time.perf_counter()
+            value = task.get_output(self.engine.current_frame, int(socket_idx))
+            self.engine.diagnostics._perf_add("preview", time.perf_counter() - t0)
+            return value
+        except Exception as exc:
+            utils.note_swallowed(where, exc)
+            return None
+
     def _commit_graph_results(self, graph, graph_key, results, ctx):
         geometry_proxy_names = ctx.geometry_proxy_names
         try:
             # Stage C (main thread only): commit numeric results into resolved sinks.
             t0 = time.perf_counter()
+            baked = getattr(graph, "baked_attr_keys", None)
+            if baked:
+                results = {k: v for k, v in results.items() if k not in baked}
             self.engine.latest_values.update(results)
             touched = self.engine.writer.commit_results(graph, results, active_keys=set(graph.output_attr_keys))
             self.engine.diagnostics._perf_add("proxy_write", time.perf_counter() - t0)

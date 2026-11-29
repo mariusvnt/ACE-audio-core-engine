@@ -3,6 +3,7 @@
 import threading
 import time
 from collections import deque
+from types import SimpleNamespace
 from typing import Dict, Any, Optional, Tuple
 import numpy as np
 from ..input.reception import AudioReception, build_live_flow_identifier
@@ -34,6 +35,17 @@ def _clear_file_open_locks():
         idle = [k for k, v in _FILE_OPEN_LOCKS.items() if not v.locked()]
         for k in idle:
             _FILE_OPEN_LOCKS.pop(k, None)
+def downbeat_scene_seconds(source, frame_start: float, fps: float) -> float:
+    """A source's first downbeat on the clock of Scene Time's Seconds (frame / fps); 0 for a live input.
+
+    A file source starts at the scene's first frame, so its downbeat comes frame_start / fps
+    plus its time in the file.
+    """
+    if source is None or str(getattr(source, "source_type", "") or "").upper() != "FILE":
+        return 0.0
+    return float(frame_start) / max(float(fps), 1e-6) + float(getattr(source, "downbeat", 0.0) or 0.0)
+
+
 class SourceTask(SourceClock, ACEAudioTask):
     """Audio source bridge task — supplies raw audio chunks to downstream nodes."""
     def __init__(self, node_id, params, block_size):
@@ -75,6 +87,14 @@ class SourceTask(SourceClock, ACEAudioTask):
         # One read of the reader at a time: the main thread's and the prefetch
         # thread's both move its one cursor, and interleaved they skip a block.
         self._read_lock = threading.RLock()
+        # Off for a copy that reads on another thread already (the bake): no prefetch thread.
+        self.prefetch_allowed: bool = True
+        # Set while the frame runner replays frames after a seek: those reads bypass the prefetch.
+        self.replaying: bool = False
+        # What the prefetch thread's read needs from the source and the settings, read by the
+        # main thread when it asks for the read (_context_view). The thread never reads Blender
+        # data: an undo or a delete can free it while the thread runs.
+        self._prefetch_view: Optional[Any] = None
 
     def _start_prefetch_thread(self):
         if self._prefetch_thread is not None and self._prefetch_thread.is_alive():
@@ -115,7 +135,8 @@ class SourceTask(SourceClock, ACEAudioTask):
                 break
             self._prefetch_trigger.clear()
             target_frame = self._prefetch_target_frame
-            if target_frame is None:
+            view = self._prefetch_view
+            if target_frame is None or view is None:
                 continue
             # Wait for a read on the main thread to finish, unless stopped meanwhile.
             while not self._read_lock.acquire(timeout=0.05):
@@ -125,7 +146,7 @@ class SourceTask(SourceClock, ACEAudioTask):
                 if self._prefetch_stop.is_set():
                     return
                 # The frame goes in as an argument: the main thread owns _current_frame_request.
-                chunk = self._read_next_block_sync(track_perf_stage=False, frame_request=target_frame)
+                chunk = self._read_next_block_sync(track_perf_stage=False, frame_request=target_frame, view=view, prefetch=True)
             except Exception as exc:
                 utils.note_swallowed("source.SourceTask._prefetch_loop", exc)
                 chunk = None
@@ -147,12 +168,14 @@ class SourceTask(SourceClock, ACEAudioTask):
         return self.silence_buffer
 
     def _extract_result(self, socket_idx):
-        """Output 0 is the audio; 1 and 2 are the source's BPM and Beats per Bar (ACE_NODES order)."""
-        if socket_idx in (1, 2):
+        """Output 0 is the audio; 1, 2 and 3 the source's BPM, Beats per Bar and Downbeat (ACE_NODES order)."""
+        if socket_idx in (1, 2, 3):
             ctx = self.source_context
             if socket_idx == 1:
                 return float(getattr(ctx, "bpm", 120.0) or 120.0) if ctx else 120.0
-            return int(getattr(ctx, "beats_per_bar", 4) or 4) if ctx else 4
+            if socket_idx == 2:
+                return int(getattr(ctx, "beats_per_bar", 4) or 4) if ctx else 4
+            return downbeat_scene_seconds(ctx, self.scene_frame_start, self.scene_fps)
         return super()._extract_result(socket_idx)
 
     def _flush_pending_ctx_writes(self) -> None:
@@ -184,6 +207,16 @@ class SourceTask(SourceClock, ACEAudioTask):
         if mode not in {"fixed", "adaptive"}:
             mode = "fixed"
         return mode
+
+    def _context_view(self) -> SimpleNamespace:
+        """What a block read needs from the source and the settings, read now: on the main thread only."""
+        ctx = self.source_context
+        return SimpleNamespace(
+            signature=self._config_signature(),
+            source_type=str(getattr(ctx, "source_type", "") or "").upper() if ctx else "",
+            timeslice_mode=self._timeslice_mode_hint(),
+            live_latency_ms=float(getattr(ctx, "live_latency_ms", 0.0) or 0.0) if ctx else 0.0,
+        )
 
     def _config_signature(self) -> Tuple[Any, ...]:
         ctx = self.source_context

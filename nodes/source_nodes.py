@@ -8,19 +8,24 @@ The user chooses it; ACE never writes it during a compile.
   which carries the id and reads the source's BPM and Beats per Bar from the
   scene.
 
+Both also show a dropdown of the sources, which follows this binding and changes
+it when the user picks another (source_menu.py).
+
 A node whose proxy or group no longer belongs to a source reads nothing.
 """
 
 import bpy  # type: ignore
 from ..core.proxy.manager import ACEProxyManager
+from . import source_menu
 from .identity import SOURCE_ID_KEY, ace_nodes
+from ..vars import SOURCE_KIND
 from .. import utils
 
 
 def is_source_node(node) -> bool:
     from .identity import node_kind
 
-    return node_kind(node) == ("source_mngmt", "src")
+    return node_kind(node) == SOURCE_KIND
 
 
 def _proxy_socket(node):
@@ -70,18 +75,40 @@ def set_node_source(node, source, scene) -> None:
     name = str(source.name or "Source")
     if not node.label or node.label in (old_name, "Source"):
         node.label = name
+    source_menu.show_source(node)
+
+
+def clear_node_source(node, scene) -> None:
+    """Make *node* read no source: the user chose "None" in its dropdown."""
+    current = node_source_id(node)
+    project = getattr(scene, "audiocore", None)
+    old_name = next((s.name for s in getattr(project, "audio_sources", []) if s.stable_id == current), "")
+    group = getattr(node, "node_tree", None)
+    if str(getattr(group, "bl_idname", "") or "") == "ShaderNodeTree":
+        from .shader.factory import ACEShaderNodeFactory
+
+        node.node_tree = ACEShaderNodeFactory.template_group(*SOURCE_KIND)
+    else:
+        socket = _proxy_socket(node)
+        if socket is not None:
+            socket.default_value = None
+    if old_name and node.label == old_name:
+        node.label = "Source"
+    source_menu.show_source(node)
 
 
 def source_nodes(trees):
     """(node, source id) of every Source node in *trees*."""
     for tree in trees:
         for node, category, node_type in ace_nodes(tree):
-            if (category, node_type) == ("source_mngmt", "src"):
+            if (category, node_type) == SOURCE_KIND:
                 yield node, node_source_id(node)
 
 
 def editable_trees():
-    trees = [ng for ng in bpy.data.node_groups if not ng.name.startswith(".ACE_")]
+    from .identity import is_ace_group
+
+    trees = [ng for ng in bpy.data.node_groups if not is_ace_group(ng)]
     trees += [m.node_tree for m in bpy.data.materials if m.node_tree is not None]
     trees += [w.node_tree for w in bpy.data.worlds if w.node_tree is not None]
     return [t for t in trees if getattr(t, "library", None) is None]

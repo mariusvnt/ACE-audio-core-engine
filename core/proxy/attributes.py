@@ -4,22 +4,28 @@ import bpy # type: ignore
 import numpy as np
 from typing import Dict, Set, Any
 from ..id_management import ACEIdManager
+from ...vars import writes_values
 from ... import utils
 
 
 # A source's tempo, on its proxy mesh for the GN Source node's BPM and Beats per Bar outputs.
-SOURCE_TEMPO_ATTRS = {"ACE_bpm": "FLOAT", "ACE_beats_per_bar": "INT"}
+SOURCE_TEMPO_ATTRS = {"ACE_bpm": "FLOAT", "ACE_beats_per_bar": "INT", "ACE_downbeat": "FLOAT"}
+
+# The scene frame of point 0 of a baked proxy mesh (one point per frame). The node groups sample
+# point floor(frame) - ACE_frame0, clamped: a live proxy has one point, so they read it whatever
+# the frame (ARCHITECTURE.md §8, Bake).
+FRAME0_ATTR = "ACE_frame0"
 
 
-def write_source_tempo(proxy, bpm: float, beats_per_bar: int) -> bool:
-    """Write a source's tempo on its proxy mesh; True when a value changed."""
+def write_source_tempo(proxy, bpm: float, beats_per_bar: int, downbeat: float = 0.0) -> bool:
+    """Write a source's tempo (and its downbeat, in scene seconds) on its proxy mesh; True when a value changed."""
     utils.assert_main_thread("write_source_tempo")
     mesh = getattr(proxy, "data", None)
     attributes = getattr(mesh, "attributes", None)
     if attributes is None or not len(getattr(mesh, "vertices", ())):
         return False
     changed = False
-    for name, value in (("ACE_bpm", float(bpm)), ("ACE_beats_per_bar", int(beats_per_bar))):
+    for name, value in (("ACE_bpm", float(bpm)), ("ACE_beats_per_bar", int(beats_per_bar)), ("ACE_downbeat", float(downbeat))):
         attr = attributes.get(name)
         if attr is not None and (attr.data_type != SOURCE_TEMPO_ATTRS[name] or attr.domain != "POINT"):
             attributes.remove(attr)
@@ -41,10 +47,7 @@ class AttributeSinks:
             return
 
         for node in self.abstract_tree.nodes.values():
-            is_stream = node.category == 'stream'
-            is_rolling_avg = node.type == 'util_rolling_avg' and node.category == 'utilities'
-            is_stream_accumulator = node.type == 'stream_accumulator' and node.category == 'utilities'
-            if not (is_stream or is_rolling_avg or is_stream_accumulator):
+            if not writes_values(node.category, node.type):
                 continue
 
             for sock in node.outputs:
@@ -89,6 +92,7 @@ class AttributeSinks:
         return not (
             attr_name in required
             or attr_name in SOURCE_TEMPO_ATTRS
+            or attr_name == FRAME0_ATTR
             or attr_name == "position"
             or attr_name.startswith(".")
         )
@@ -98,7 +102,7 @@ class AttributeSinks:
 
         With *prune_existing*, attributes no output writes any more go.
         """
-        utils.assert_main_thread("ensure_attributes_exist")
+        utils.assert_main_thread("ensure_attributes_exist", job_thread_ok=True)
         mesh = getattr(proxy, "data", None)
         if not mesh:
             return
@@ -144,15 +148,20 @@ class AttributeSinks:
 
     @classmethod
     def _values_equal(cls, prev, curr) -> bool:
+        """True when a write would store the same thing: the same float32 values, as they render.
+
+        Not "close": a change skipped as small would leave a frame's value depending on the
+        frames written before it, and a bake would no longer equal playback.
+        """
         if isinstance(prev, (int, float)) and isinstance(curr, (int, float)):
-            return abs(float(prev) - float(curr)) <= 1e-6
+            return bool(np.float32(prev) == np.float32(curr))
         if isinstance(prev, np.ndarray):
             prev = prev.tolist()
         if isinstance(curr, np.ndarray):
             curr = curr.tolist()
         if isinstance(prev, (list, tuple)) and isinstance(curr, (list, tuple)):
             try:
-                return bool(np.allclose(np.asarray(prev, dtype=np.float32), np.asarray(curr, dtype=np.float32), atol=1e-6))
+                return bool(np.array_equal(np.asarray(prev, dtype=np.float32), np.asarray(curr, dtype=np.float32)))
             except Exception as exc:
                 utils.note_swallowed("attributes.AttributeSinks._values_equal", exc)
                 return False
@@ -163,7 +172,7 @@ class AttributeSinks:
 
         Names in *pulses* are written every frame, even when unchanged (pulse outputs reset).
         """
-        utils.assert_main_thread("update_proxy_object")
+        utils.assert_main_thread("update_proxy_object", job_thread_ok=True)
         mesh = getattr(proxy, "data", None)
         if not mesh:
             return
@@ -191,7 +200,7 @@ class AttributeSinks:
                     utils.note_swallowed("attributes.AttributeSinks.update_proxy_object", exc)
                     continue
                 prev = last_vals.get(attr_name)
-                if not _is_transient and isinstance(prev, float) and abs(prev - val) <= 1e-6:
+                if not _is_transient and isinstance(prev, float) and np.float32(prev) == np.float32(val):
                     continue
                 last_vals[attr_name] = val
             elif dtype in ('FLOAT_VECTOR', 'FLOAT_COLOR'):
@@ -206,7 +215,7 @@ class AttributeSinks:
                 flat = np.zeros(target_len, dtype=np.float32)
                 flat[: min(target_len, arr.size)] = arr.ravel()[:target_len]
                 prev = last_vals.get(attr_name)
-                if isinstance(prev, np.ndarray) and prev.shape == flat.shape and np.allclose(prev, flat, atol=1e-6):
+                if isinstance(prev, np.ndarray) and prev.shape == flat.shape and np.array_equal(prev, flat):
                     continue
                 last_vals[attr_name] = flat
             else:

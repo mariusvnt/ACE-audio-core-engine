@@ -29,9 +29,7 @@ class ACEAudioTask:
         self.inputs: Dict[int, TaskConnection] = {} 
         self.cached_output: Any = None
         self.last_frame_processed = -1
-        self._current_chunk: Optional[AudioChunk] = None
-        self._current_chunk_frame: int = -1
-        
+
         self.silence_buffer = np.zeros(block_size, dtype=np.float32)
         
         self.source_context = None
@@ -145,9 +143,7 @@ class ACEAudioTask:
         return self.cached_output
 
     def _tag_output_frame(self, value, frame_index: int):
-        current_chunk = self._tag_output_frame_recursive(value, frame_index)
-        self._current_chunk = current_chunk
-        self._current_chunk_frame = int(frame_index) if current_chunk is not None else -1
+        self._tag_output_frame_recursive(value, frame_index)
 
     def _tag_output_frame_recursive(self, value, frame_index: int) -> Optional[AudioChunk]:
         if isinstance(value, AudioChunk):
@@ -163,3 +159,14 @@ class ACEAudioTask:
     def process(self, inputs: Dict[int, Any]):
         """Override this."""
         return self.silence_buffer
+
+    def settle_frames(self, fps: float) -> Optional[int]:
+        """Frames this task needs to forget what came before: 0 for none, None when it never forgets.
+
+        After a seek, the frame runner resets a stateful task and replays that many frames
+        before the target, so the value matches playing up to it (ARCHITECTURE.md §3, Time).
+        """
+        return 0
+
+    def reset_state(self) -> None:
+        """Forget what came before, as a new task would."""

@@ -34,7 +34,7 @@ MODULE_NAMES = [
     "core.tasks.delta",
     "core.tasks.stream",
     "core.tasks.preview",
-    "core.tasks.utility",
+    "core.tasks.factory",
     "core.tasks.graph",
     "core.worker",
     "core.worker.graph",
@@ -73,6 +73,8 @@ MODULE_NAMES = [
     "nodes",
     "nodes.frontend",
     "nodes.identity",
+    "nodes.groups",
+    "nodes.layout",
     "nodes.source_nodes",
     "nodes.definitions",
     "nodes.geometry",
@@ -85,8 +87,10 @@ MODULE_NAMES = [
     "nodes.dynamic_audio_operators",
     "nodes.driven_values",
     "nodes.split_freqs",
+    "nodes.placement",
     "ui",
     "ui.gn_menu",
+    "ui.clipboard",
     "ui.n_panel_operators",
     "ui.panel",
     "ui.panel.helpers",
@@ -180,6 +184,12 @@ def unregister():
     from .utils import log
 
     _remove_handlers_and_timers(log)
+    try:
+        from .core import sequencer
+
+        sequencer.restore_all_mutes()  # no strip stays muted by an ACE that is gone
+    except Exception as e:  # noqa: BLE001 boundary: unregister goes on
+        log(f"Failed to unmute ACE's Sequencer strips: {e}", 'ERROR')
 
     for module in reversed(list(modules)):
         if hasattr(module, "unregister"):

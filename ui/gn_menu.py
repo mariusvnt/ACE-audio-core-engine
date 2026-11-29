@@ -1,18 +1,26 @@
 import bpy # type: ignore
-from ..vars import ACE_NODES, node_modes
-from ..nodes.modes import apply_node_mode
+from ..vars import ACE_NODES, MENU_SEPARATOR_AFTER, SPLITTER_KIND, node_is_native
+from ..nodes.placement import place_node
 from ..nodes.geometry.factory import ACEDummyNodeFactory
 from ..nodes.shader.factory import ACEShaderNodeFactory
-from ..nodes.identity import new_sink_name, value_outputs
+from ..nodes.identity import new_sink_name, node_value_outputs
 from ..core.engine.sinks import write_sink_names
 from ..core.proxy.manager import ACEProxyManager
 from ..nodes.dynamic_audio_operators import ACESplitterManager
-from ..nodes.source_nodes import set_node_source
 from .. import utils
 
+def _node_available(category: str, node_type: str, tree_type: str) -> bool:
+    """Every node is offered in both editors: a controller in a shader is computed by a Geometry Nodes copy."""
+    return tree_type in ("GeometryNodeTree", "ShaderNodeTree") or not node_is_native(category, node_type)
+
+
+# A category is offered where at least one of its nodes is: an empty submenu is hidden.
 _ALLOWED_CATEGORIES_BY_TREE_TYPE = {
-    "GeometryNodeTree": ("source_mngmt", "delta", "stream", "utilities"),
-    "ShaderNodeTree": ("source_mngmt", "delta", "stream", "utilities"),
+    tree_type: tuple(
+        category for category, cat_def in ACE_NODES.items()
+        if any(_node_available(category, node_type, tree_type) for node_type in cat_def["nodes"])
+    )
+    for tree_type in ("GeometryNodeTree", "ShaderNodeTree")
 }
 
 
@@ -72,19 +80,10 @@ class ACE_OT_add_node_group(bpy.types.Operator):
             ACEProxyManager.ensure_proxy_for_source(source, scene=getattr(context, "scene", None))
         return getattr(source, "proxy_object_name", "") or ""
 
-    @staticmethod
-    def _initialize_source_binding(node, context):
-        """A new Source node reads the active source."""
-        _, active_source = utils._get_active_source(context)
-        if active_source is None:
-            return
-        with utils.logged_errors("gn_menu.ACE_OT_add_node_group._initialize_source_binding"):
-            set_node_source(node, active_source, getattr(context, "scene", None))
-
     @classmethod
     def _initialize_sink_names(cls, node, category: str, node_type: str, context):
         """Name the values a new output node writes; the names stay as they are from then on."""
-        outputs = value_outputs(category, node_type)
+        outputs = node_value_outputs(category, node_type, str(getattr(getattr(node, "id_data", None), "bl_idname", "") or ""))
         if not outputs:
             return
         names: dict[int, str] = {}
@@ -165,7 +164,7 @@ class ACE_OT_add_node_group(bpy.types.Operator):
         group_node_type = self._group_node_type_for_context(context)
         splitter_bands = 2
         
-        if self.category_key == "delta" and self.node_type_key == "frequency_splitter":
+        if (self.category_key, self.node_type_key) == SPLITTER_KIND:
             try:
                 ace = getattr(getattr(context, "scene", None), "audiocore", None)
                 settings = getattr(ace, "engine_settings", None) if ace else None
@@ -176,15 +175,11 @@ class ACE_OT_add_node_group(bpy.types.Operator):
             splitter_bands = max(2, min(splitter_bands, 8))
             group = ACESplitterManager.get_or_create_variant(splitter_bands, tree)
         else:
-            group_name = factory_cls.get_group_name(self.category_key, self.node_type_key)
-            existing_group = bpy.data.node_groups.get(group_name)
-            if existing_group is None or str(getattr(existing_group, "bl_idname", "") or "") != tree_type:
-                try:
-                    factory_cls.rebuild_node_group(self.category_key, self.node_type_key)
-                except Exception as e:
-                    self.report({'ERROR'}, f"Could not build node group: {str(e)}")
-                    return {'CANCELLED'}
-            group = bpy.data.node_groups.get(group_name)
+            try:
+                group = factory_cls.template_group(self.category_key, self.node_type_key)
+            except Exception as e:
+                self.report({'ERROR'}, f"Could not build node group: {str(e)}")
+                return {'CANCELLED'}
         if group is None:
             self.report({'ERROR'}, "Could not resolve node group.")
             return {'CANCELLED'}
@@ -196,15 +191,11 @@ class ACE_OT_add_node_group(bpy.types.Operator):
         node.label = ACE_NODES[self.category_key]['nodes'][self.node_type_key]['label']
         node.name = node.label
 
-        if self.node_type_key == 'frequency_splitter':
-            node['ace_band_count'] = max(2, min(int(node.get('ace_band_count', splitter_bands)), 8))
-            node.label = f"{node.label} ({int(node['ace_band_count'])} Bands)"
-        if self.node_type_key == 'preview_sink':
-            node["ace_preview_enabled"] = bool(node.get("ace_preview_enabled", True))
-        if node_modes(self.category_key, self.node_type_key):
-            apply_node_mode(node, self.category_key, self.node_type_key, None)
-        if self.category_key == "source_mngmt" and self.node_type_key == "src":
-            self._initialize_source_binding(node, context)
+        if (self.category_key, self.node_type_key) == SPLITTER_KIND:
+            node['ace_band_count'] = splitter_bands
+            node.label = f"{node.label} ({splitter_bands} Bands)"
+        _, active_source = utils._get_active_source(context)
+        place_node(node, self.category_key, self.node_type_key, getattr(context, "scene", None), source=active_source)
 
         self._initialize_sink_names(node, self.category_key, self.node_type_key, context)
         self._show_attr_id_socket_values(node)
@@ -240,55 +231,36 @@ class ACE_MT_add_node_menu_base(bpy.types.Menu):
         
         for type_key in sorted_keys:
             node_def = nodes_dict[type_key]
+            if not _node_available(category_key, type_key, _menu_tree_type(context)):
+                continue
             
             op = layout.operator("ace.add_node_group", text=node_def['label'], icon=node_def['icon'] or 'NONE')
             op.category_key = category_key
             op.node_type_key = type_key
 
 
-class ACE_MT_delta(ACE_MT_add_node_menu_base):
-    bl_idname = "ACE_MT_delta"
-    bl_label = "Delta"
+def _category_menu(category_key: str):
+    """The submenu of one ACE_NODES category."""
 
-    @classmethod
     def poll(cls, context):
-        return "delta" in _allowed_categories_for_context(context)
+        return category_key in _allowed_categories_for_context(context)
 
     def draw(self, context):
-        self.draw_category_items(context, "delta")
+        self.draw_category_items(context, category_key)
 
-class ACE_MT_source_mngmt(ACE_MT_add_node_menu_base):
-    bl_idname = "ACE_MT_source_mngmt"
-    bl_label = "Input"
+    return type(
+        f"ACE_MT_{category_key}",
+        (ACE_MT_add_node_menu_base,),
+        {
+            "bl_idname": f"ACE_MT_{category_key}",
+            "bl_label": ACE_NODES[category_key]["meta"]["label"],
+            "poll": classmethod(poll),
+            "draw": draw,
+        },
+    )
 
-    @classmethod
-    def poll(cls, context):
-        return "source_mngmt" in _allowed_categories_for_context(context)
 
-    def draw(self, context):
-        self.draw_category_items(context, "source_mngmt")
-
-class ACE_MT_stream(ACE_MT_add_node_menu_base):
-    bl_idname = "ACE_MT_stream"
-    bl_label = "Stream"
-
-    @classmethod
-    def poll(cls, context):
-        return "stream" in _allowed_categories_for_context(context)
-
-    def draw(self, context):
-        self.draw_category_items(context, "stream")
-
-class ACE_MT_utilities(ACE_MT_add_node_menu_base):
-    bl_idname = "ACE_MT_utilities"
-    bl_label = "Utilities"
-
-    @classmethod
-    def poll(cls, context):
-        return "utilities" in _allowed_categories_for_context(context)
-
-    def draw(self, context):
-        self.draw_category_items(context, "utilities")
+_CATEGORY_MENUS = tuple(_category_menu(category_key) for category_key in ACE_NODES)
 
 
 class ACE_MT_add_node_menu(bpy.types.Menu):
@@ -298,14 +270,12 @@ class ACE_MT_add_node_menu(bpy.types.Menu):
     def draw(self, context):
         layout = self.layout
         allowed = set(_allowed_categories_for_context(context))
-        if "source_mngmt" in allowed:
-            layout.menu("ACE_MT_source_mngmt", icon='OUTLINER_OB_EMPTY')
-        if "delta" in allowed:
-            layout.menu("ACE_MT_delta", icon='MOD_WAVE')
-        if "stream" in allowed:
-            layout.menu("ACE_MT_stream", icon='GRAPH')
-        if "utilities" in allowed:
-            layout.menu("ACE_MT_utilities", icon='MODIFIER')
+        for category_key in ACE_NODES:
+            if category_key in allowed:
+                icon = ACE_NODES[category_key]["meta"].get("icon") or "NONE"
+                layout.menu(f"ACE_MT_{category_key}", icon=icon)
+            if category_key == MENU_SEPARATOR_AFTER:
+                layout.separator()
 
 def add_node_menu_func(self, context):
     space = getattr(context, "space_data", None)
@@ -328,10 +298,7 @@ def add_shader_category_menu_func(self, context):
 
 classes = (
     ACE_OT_add_node_group,
-    ACE_MT_source_mngmt,
-    ACE_MT_delta,
-    ACE_MT_stream,
-    ACE_MT_utilities,
+    *_CATEGORY_MENUS,
     ACE_MT_add_node_menu,
 )
 

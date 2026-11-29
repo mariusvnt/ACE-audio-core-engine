@@ -1,7 +1,6 @@
 """The ACE engine: one ``ACEAudioEngine`` per Blender scene."""
 
 import bpy
-import queue
 import time
 from typing import Dict, Optional
 from ... import utils
@@ -36,6 +35,18 @@ class ACEAudioEngine:
         self.graphs: Dict[str, ACEAudioGraph] = {}
         # Latest value of every operator output, by 'node_id:socket' (linked split frequencies read it).
         self.latest_values: dict = {}
+        # The render being run: frames it has computed (one graph run per rendered frame), and
+        # what it reported about sources that do not render exactly (ARCHITECTURE.md §3, Time).
+        self.render_active: bool = False
+        self.render_frames_done: set = set()
+        self.render_notes: list = []
+        # Tree key -> links into ACE nodes that ACE ignores (nodes/link_rules.py), from the last compile.
+        self.ignored_links: dict = {}
+        self.sequencer_source_ids: frozenset = frozenset()  # sources with a Sequencer strip, at the last compile
+        # Sink names of shader measurements that a shader controller's Geometry Nodes copy reads
+        # from proxies (nodes/shader/mirror.py): they are written there too.
+        self.mirror_reads: set = set()
+        self.live_session = None  # a core.live.LiveSession while one runs (core/clock.py, Clock.LIVE)
         self.current_frame = 0
         self.last_scene_frame = -1
         self.writer: Optional[ACEProxyManager] = None
@@ -261,14 +272,10 @@ class ACEAudioEngine:
         self.frame._preview_next_eval_ts = 0.0
         if clear_bake_cache:
             self.bake._clear_bake_cache()
-        self.bake._bake_jobs.clear()
-        try:
-            while True:
-                self.bake._bake_result_queue.get_nowait()
-        except queue.Empty:
-            pass
-        except Exception as exc:
-            utils.note_swallowed("engine.ACEAudioEngine._shutdown_graphs#2", exc)
+        if stop_parallel_pool or clear_bake_cache:
+            # A bake runs on its own tasks, so a recompile or an undo leaves it running; its
+            # result is checked against the source's signals when it lands.
+            self.bake.cancel_jobs()
         return previous
 
     def invalidate_runtime_caches(self):
@@ -306,6 +313,9 @@ class ACEAudioEngine:
 
     @staticmethod
     def _unsafe_for_handler_writes(scene) -> bool:
+        if not utils.is_main_thread():
+            # A handler called on a job's thread writes only while the job locks the interface.
+            return not utils.on_locked_job_thread()
         is_rendering = ACEAudioEngine._is_rendering_job()
         if not is_rendering:
             return False
@@ -368,6 +378,17 @@ class ACEAudioEngine:
         return False
 
     @staticmethod
+    def _is_timeline_moving() -> bool:
+        """True while Blender plays or the user scrubs: frames come too fast to compute each here."""
+        with utils.logged_errors("engine.ACEAudioEngine._is_timeline_moving"):
+            wm = getattr(getattr(bpy, "context", None), "window_manager", None)
+            for win in getattr(wm, "windows", []) if wm else []:
+                screen = getattr(win, "screen", None)
+                if screen and (getattr(screen, "is_animation_playing", False) or getattr(screen, "is_scrubbing", False)):
+                    return True
+        return False
+
+    @staticmethod
     def _tree_has_ace_nodes(tree: bpy.types.NodeTree | None):
         return FrontendTracker._tree_has_ace_nodes(tree)
 
@@ -402,17 +423,11 @@ class ACEAudioEngine:
     def get_dsp_node_profile_snapshot(self, reset: bool=False):
         return self.diagnostics.get_dsp_node_profile_snapshot(reset)
 
-    def get_perf_current(self):
-        return self.diagnostics.get_perf_current()
-
     def get_perf_snapshot(self, reset: bool=False):
         return self.diagnostics.get_perf_snapshot(reset)
 
     def get_runtime_diagnostics(self, reset: bool=False):
         return self.diagnostics.get_runtime_diagnostics(reset)
-
-    def get_runtime_diagnostics_current(self):
-        return self.diagnostics.get_runtime_diagnostics_current()
 
     @classmethod
     def preview_monitor_available(cls):

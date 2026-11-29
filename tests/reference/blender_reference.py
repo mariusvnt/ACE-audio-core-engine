@@ -84,7 +84,12 @@ def read_node_outputs(engine) -> dict:
                 attr = attrs.get(str(getattr(binding, "target_data_name", "") or "")) if attrs is not None else None
                 if attr is None or len(attr.data) == 0:
                     continue
-                item = attr.data[0]
+                # A baked proxy holds one point per frame from ACE_frame0 on, as the node groups read it.
+                frame0 = attrs.get("ACE_frame0")
+                index = 0
+                if frame0 is not None and len(attr.data) > 1:
+                    index = min(max(int(bpy.context.scene.frame_current) - int(frame0.data[0].value), 0), len(attr.data) - 1)
+                item = attr.data[index]
                 value = tuple(item.vector) if hasattr(item, "vector") else float(item.value)
                 sink_name = str(getattr(binding, "target_data_name", "") or "")
                 for instance_id, sink, _kind in info.get("sinks") or [(info.get("node_id", ""), sink_name, "")]:
@@ -94,11 +99,11 @@ def read_node_outputs(engine) -> dict:
 
 
 def read_source_tempo(source_node) -> dict:
-    """The Source node's BPM and Beats per Bar: the attributes its group reads from the proxy."""
+    """The Source node's BPM, Beats per Bar and Downbeat: the attributes its group reads from the proxy."""
     proxy = source_node.inputs["Proxy Object"].default_value
     attrs = getattr(getattr(proxy, "data", None), "attributes", None)
     out = {}
-    for name, attr_name in (("BPM", "ACE_bpm"), ("Beats per Bar", "ACE_beats_per_bar")):
+    for name, attr_name in (("BPM", "ACE_bpm"), ("Beats per Bar", "ACE_beats_per_bar"), ("Downbeat", "ACE_downbeat")):
         attr = attrs.get(attr_name) if attrs is not None else None
         if attr is not None and len(attr.data):
             out[name] = float(attr.data[0].value)
@@ -116,7 +121,7 @@ def _sockets(sockets, kind):
 def build_tree(addon_key, scene, cases):
     """One GN tree: a Source node, and every case's chain hanging off it. Returns {case_id: last node}."""
     _obj, tree = _new_gn_tree(scene, "ACE_Reference")
-    source = _add_ace_node(addon_key, tree, "source_mngmt", "src", "Source")
+    source = _add_ace_node(addon_key, tree, "input", "src", "Source")
     last_nodes = {}
     for case in cases:
         prev = source
@@ -152,13 +157,14 @@ def _clear_spectrum_cache(addon_key) -> None:
 
 def reset_tempo(source) -> None:
     """Back to a new source's tempo: a file with no beat keeps whatever the last one set."""
-    for key in ("ace_bpm_user_override", "ace_meter_user_override", "ace_tempo_detect_status",
+    for key in ("ace_bpm_user_override", "ace_meter_user_override", "ace_downbeat_user_override", "ace_tempo_detect_status",
                 "ace_tempo_detect_message", "ace_tempo_detect_filepath", "ace_tempo_detect_mtime",
                 "ace_tempo_detect_auto"):
         if key in source:
             del source[key]
     source.property_unset("bpm")
     source.property_unset("beats_per_bar")
+    source.property_unset("downbeat")
 
 
 def settle(addon_key, engine, scene, timeout_s=60.0):
@@ -249,9 +255,33 @@ def fresh_engine(addon_key, scene):
     return engine
 
 
-def record(addon_key, scene, last_nodes, n_frames) -> dict:
-    """{"<case>/<output>": array over frames}, played from frame_start on a fresh engine."""
+def wait_for_bake(engine, source, timeout_s=120.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while str(source.get("ace_bake_status", "")) == "baking" and time.monotonic() < deadline:
+        engine.bake.flush_bake_results()
+        time.sleep(0.02)
+    engine.bake.flush_bake_results()
+    status = str(source.get("ace_bake_status", ""))
+    if status != "done":
+        raise AssertionError(f"The bake ended as {status!r}: {source.get('ace_bake_error')!r}")
+
+
+def record(addon_key, scene, last_nodes, n_frames, first_offset=0, bake_source=None) -> dict:
+    """{"<case>/<output>": array over frames}, played on a fresh engine.
+
+    The frames are frame_start + first_offset to the end: with an offset, the pass starts
+    with a jump. With *bake_source*, the source is baked first and the frames read the bake.
+    """
     engine = fresh_engine(addon_key, scene)
+    if bake_source is None:
+        # A bake is Blender data and outlives a file load: a pass that streams starts without one.
+        for source in scene.audiocore.audio_sources:
+            engine.bake.store.clear(str(source.stable_id))
+        engine.bake.layout()
+    else:
+        if not engine.bake.bake_source_to_cache(bake_source, scene=scene):
+            raise AssertionError("The bake did not start")
+        wait_for_bake(engine, bake_source)
     compiles = []
     original = engine.compiler.compile_scene_frontends
     frontends = engine.frontends
@@ -260,7 +290,7 @@ def record(addon_key, scene, last_nodes, n_frames) -> dict:
         compiles.append((scene.frame_current, dict(dirty_since))), original(*a, **k))[1]
     rows: dict = {}
     try:
-        for k in range(n_frames):
+        for k in range(int(first_offset), n_frames):
             scene.frame_set(scene.frame_start + k)
             for uid in list(getattr(frontends, "_dirty_frontend_uids", None) or ()):
                 dirty_since.setdefault(uid, scene.frame_current)
@@ -383,7 +413,7 @@ def main():
         if int(meta.get("fixture_version", -1)) != fixtures.FIXTURE_VERSION:
             raise AssertionError(f"Goldens were recorded from fixture version {meta.get('fixture_version')}, not {fixtures.FIXTURE_VERSION}")
 
-    summary = {"drift": {}, "nondeterministic": {}, "threads_vs_off": {}, "warnings": {}}
+    summary = {"drift": {}, "nondeterministic": {}, "threads_vs_off": {}, "bake_vs_stream": {}, "seek_then_play": {}, "warnings": {}}
     hashes = {}
     t_start = time.monotonic()
     for name in names:
@@ -430,7 +460,30 @@ def main():
             if first_frame:
                 summary["warnings"].setdefault("threads_first_frame", {})[tag] = sorted(first_frame)
 
+            # The bake streams on fresh tasks: it equals a fresh playback, bit for bit.
+            baked = record(addon_key, scene, last_nodes, n_frames, bake_source=src)
+            engine = engine_cls.ensure_instance(scene)
+            unequal = sorted(k for k in set(first) | set(baked)
+                             if k not in first or k not in baked or not np.array_equal(first[k], baked[k], equal_nan=True))
+            if unequal:
+                summary["bake_vs_stream"][tag] = {
+                    k: np.flatnonzero(np.any(np.reshape(first[k] != baked[k], (len(first[k]), -1)), axis=1))[:8].tolist()
+                    if k in first and k in baked and first[k].shape == baked[k].shape else "missing or reshaped"
+                    for k in unequal
+                }
+
+            # A jump to the middle, then playing on: stateful nodes settle after the jump.
+            middle = n_frames // 2
+            seeked = record(addon_key, scene, last_nodes, n_frames, first_offset=middle)
+            engine = engine_cls.ensure_instance(scene)
+            settleable = {k: v for k, v in seeked.items() if not k.split("/", 1)[0].startswith(spec.NOT_SETTLEABLE)}
+            seek_drift = compare(settleable, {k: v[middle:] for k, v in first.items() if k in settleable})
+            if seek_drift:
+                summary["seek_then_play"][tag] = seek_drift
+
             np.savez(os.path.join(opts["out"], f"actual_{tag}"), **first)
+            np.savez(os.path.join(opts["out"], f"baked_{tag}"), **baked)
+            np.savez(os.path.join(opts["out"], f"seeked_{tag}"), **seeked)
             if opts["update"]:
                 os.makedirs(GOLDEN_DIR, exist_ok=True)
                 np.savez(os.path.join(GOLDEN_DIR, tag), **first)

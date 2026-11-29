@@ -3,10 +3,15 @@
 import bpy  # type: ignore
 import hashlib
 import json
-from ...vars import ACE_NODES, apply_socket_ranges
+from ...vars import (
+    ACE_NODES, ROLE_MEASURE, ROLE_PREVIEW, ROLE_SOURCE, ROLE_SPLITTER, apply_socket_ranges, node_def as registry_node_def,
+    node_is_native, node_role, value_outputs,
+)
 from ... import utils
+from .. import source_menu
 from ..frontend import remember_group_inputs
-from ..identity import VALUE_NODE_KINDS
+from ..groups import GEOMETRY, find_template, legacy_name, new_template, tag_template
+from ..layout import arrange
 
 
 class ACEDummyNodeFactory:
@@ -14,17 +19,27 @@ class ACEDummyNodeFactory:
 
     @staticmethod
     def get_group_name(category: str, node_type: str) -> str:
-        """Return the canonical hidden datablock name for an ACE node group."""
-        # Internal datablocks are hidden (leading ".") so the default Group list
-        # does not duplicate the curated ACE add menu entries.
-        return f".ACE_{category}_{node_type}"
+        """The hidden name the kind's groups are built from: its splitter variants' prefix.
+
+        The template group itself is named after the node and found by its kind (nodes/groups.py).
+        """
+        return legacy_name(category, node_type, GEOMETRY)
+
+    @staticmethod
+    def template_group(category: str, node_type: str):
+        """The kind's shared group, built when missing."""
+        ng = find_template(category, node_type, GEOMETRY)
+        if ng is None:
+            ACEDummyNodeFactory.rebuild_node_group(category, node_type)
+            ng = find_template(category, node_type, GEOMETRY)
+        return ng
 
     _NODES_CONTENT_HASH: str = ""
 
     @staticmethod
     def _ace_nodes_hash() -> str:
         try:
-            serialized = json.dumps(ACE_NODES, sort_keys=True, default=str).encode("utf-8")
+            serialized = json.dumps([ACE_NODES, INTERNALS_VERSION], sort_keys=True, default=str).encode("utf-8")
             return hashlib.blake2b(serialized, digest_size=8).hexdigest()
         except Exception as exc:
             utils.note_swallowed("factory.ACEDummyNodeFactory._ace_nodes_hash", exc)
@@ -43,20 +58,29 @@ class ACEDummyNodeFactory:
             return  # Registry unchanged — skip the full O(N) group scan.
         for cat_key, category in ACE_NODES.items():
             for type_key, node_def in category['nodes'].items():
-                group_name = ACEDummyNodeFactory.get_group_name(cat_key, type_key)
-                ng = bpy.data.node_groups.get(group_name)
+                ng = find_template(cat_key, type_key, GEOMETRY)
 
                 if ng:
-                    if ACEDummyNodeFactory._node_group_needs_refresh(ng, type_key):
+                    tag_template(ng, cat_key, type_key, GEOMETRY)
+                    if ACEDummyNodeFactory._node_group_needs_refresh(ng, cat_key, type_key):
                         remember_group_inputs(ng)
                         ng.nodes.clear()
                         ng.interface.clear()
                         ACEDummyNodeFactory._build_group_content(ng, node_def, cat_key, type_key)
+                    elif ACEDummyNodeFactory._internals_outdated(ng, cat_key, type_key):
+                        # Only the inside changed: the interface stays, so the links of the
+                        # nodes using the group in the user's trees stay too.
+                        ng.nodes.clear()
+                        ACEDummyNodeFactory._create_dummy_internals(
+                            ng, node_def.get('inputs', []), node_def.get('outputs', []), cat_key, type_key
+                        )
                     ACEDummyNodeFactory._ensure_attr_interface_visible(ng, cat_key, type_key)
                     continue
                 else:
-                    ng = bpy.data.node_groups.new(group_name, 'GeometryNodeTree')
+                    ng = new_template(cat_key, type_key, GEOMETRY)
                     ACEDummyNodeFactory._build_group_content(ng, node_def, cat_key, type_key)
+
+        source_menu.refresh_groups()  # groups of an earlier version gain the dropdown
 
         with utils.logged_errors("factory.ACEDummyNodeFactory.ensure_node_groups_exist"):
             from ..dynamic_audio_operators import ACESplitterManager
@@ -68,25 +92,29 @@ class ACEDummyNodeFactory:
     @staticmethod
     def rebuild_node_group(cat_key: str, type_key: str):
         """Force-rebuild a single node group from the current ACE_NODES definition."""
-        group_name = ACEDummyNodeFactory.get_group_name(cat_key, type_key)
-        
         try:
             node_def = ACE_NODES[cat_key]['nodes'][type_key]
         except KeyError:
             return
 
-        ng = bpy.data.node_groups.get(group_name)
+        ng = find_template(cat_key, type_key, GEOMETRY)
         if ng:
+            tag_template(ng, cat_key, type_key, GEOMETRY)
             remember_group_inputs(ng)
             ng.nodes.clear()
             ng.interface.clear()
         else:
-            ng = bpy.data.node_groups.new(group_name, 'GeometryNodeTree')
-        
+            ng = new_template(cat_key, type_key, GEOMETRY)
+
         ACEDummyNodeFactory._build_group_content(ng, node_def, cat_key, type_key)
 
     @staticmethod
-    def _node_group_needs_refresh(ng, node_type: str) -> bool:
+    def _internals_outdated(ng, category: str, node_type: str) -> bool:
+        """True when the group's internals were built by another version (they are rebuilt, the interface stays)."""
+        return ng.get("ace_internals") != INTERNALS_VERSION
+
+    @staticmethod
+    def _node_group_needs_refresh(ng, category: str, node_type: str) -> bool:
         try:
             inputs = {item.name for item in ng.interface.items_tree if getattr(item, "in_out", None) == 'INPUT'}
             outputs = {item.name for item in ng.interface.items_tree if getattr(item, "in_out", None) == 'OUTPUT'}
@@ -94,82 +122,42 @@ class ACEDummyNodeFactory:
             utils.note_swallowed("factory.ACEDummyNodeFactory._node_group_needs_refresh", exc)
             return True
 
-        if node_type == "src":
+        role = node_role(category, node_type)
+        nd = registry_node_def(category, node_type)
+        declared_inputs = {str(name) for _sock_type, name in list(nd.get("inputs", []))}
+        declared_outputs = {str(name) for _sock_type, name in list(nd.get("outputs", []))}
+        if role == ROLE_SOURCE:
             required_inputs = {"Proxy Object"}
-            required_outputs = {"Audio", "BPM", "Beats per Bar"}
-            return not required_inputs.issubset(inputs) or not required_outputs.issubset(outputs)
-        if node_type == "preview_sink":
+            return not required_inputs.issubset(inputs) or not declared_outputs.issubset(outputs)
+        if role == ROLE_PREVIEW:
             # Sink: one Audio input, no outputs required.
             return "Audio" not in inputs
-        if node_type in ("util_rolling_avg", "stream_accumulator"):
-            # No Proxy Object input: the group reads ACE_Values (a group with one is out of date).
-            required_inputs = {"Value", "Attribute ID"} | ({"Window"} if node_type == "util_rolling_avg" else set())
-            required_outputs = {"Rolling Avg"} if node_type == "util_rolling_avg" else {"Accumulated"}
-            return (
-                not required_inputs.issubset(inputs)
-                or not required_outputs.issubset(outputs)
-                or "Proxy Object" in inputs
-                or not _reads_values_object(ng)
-            )
-        stream_nodes = (
-            ACE_NODES.get("stream", {}).get("nodes", {})
-            if isinstance(ACE_NODES.get("stream", {}), dict)
-            else {}
-        )
-        if node_type in stream_nodes:
-            node_def = stream_nodes.get(node_type, {}) if isinstance(stream_nodes, dict) else {}
-            required_inputs = {str(name) for _sock_type, name in list(node_def.get("inputs", []))}
-            required_outputs = {str(name) for _sock_type, name in list(node_def.get("outputs", []))}
-            value_output_count = 0
-            for sock_type, _sock_name in list(node_def.get("outputs", [])):
-                if "Bundle" in str(sock_type or ""):
-                    continue
-                value_output_count += 1
-            if value_output_count > 0:
-                required_inputs.add("Attribute ID")
-            for idx in range(1, int(value_output_count)):
-                required_inputs.add(f"Attribute ID {int(idx + 1)}")
-            # Inputs the definition no longer declares (e.g. a removed control)
-            # also make the group stale.
-            return (
-                not required_inputs.issubset(inputs)
-                or not required_outputs.issubset(outputs)
-                or bool(inputs - required_inputs)
-            )
-
-        # Delta nodes: one Audio input and type-specific bundle outputs.
-        if node_type == "frequency_splitter":
+        if role == ROLE_SPLITTER:
             # Dynamic output count; require at least the template "Audio" output.
             return "Audio" not in inputs or not any(
                 n == "Audio" or n.startswith("Audio ") for n in outputs
             )
-
+        if node_is_native(category, node_type):
+            # Exactly the declared sockets: a controller computes from all of them.
+            return inputs != declared_inputs or outputs != declared_outputs
+        attr_inputs = set(ACEDummyNodeFactory._attr_socket_names(category, node_type))
+        if role == ROLE_MEASURE:
+            required_inputs = declared_inputs | attr_inputs
+            # Inputs the definition no longer declares (e.g. a removed control)
+            # also make the group stale.
+            return (
+                not required_inputs.issubset(inputs)
+                or not declared_outputs.issubset(outputs)
+                or bool(inputs - required_inputs)
+            )
         return False
 
     @staticmethod
     def _attr_socket_names(category: str, node_type: str) -> tuple[str, ...]:
         """Return the Attribute-ID socket names that must remain visible for a node."""
-        if category == "stream":
-            stream_nodes = (
-                ACE_NODES.get("stream", {}).get("nodes", {})
-                if isinstance(ACE_NODES.get("stream", {}), dict)
-                else {}
-            )
-            node_def = stream_nodes.get(str(node_type or ""), {}) if isinstance(stream_nodes, dict) else {}
-            outputs = list(node_def.get("outputs", [])) if isinstance(node_def, dict) else []
-            value_output_count = max(
-                1,
-                sum(1 for sock_type, _sock_name in outputs if "Bundle" not in str(sock_type or "")),
-            )
-            names = ["Attribute ID"]
-            for idx in range(1, int(value_output_count)):
-                names.append(f"Attribute ID {int(idx + 1)}")
-            return tuple(names)
-        if category == "utilities" and node_type == "util_rolling_avg":
-            return ("Attribute ID",)
-        if category == "utilities" and node_type == "stream_accumulator":
-            return ("Attribute ID",)
-        return ()
+        from ..identity import attribute_socket_name
+
+        return tuple(attribute_socket_name(slot) for slot in range(len(value_outputs(category, node_type))))
 
     @staticmethod
     def _ensure_attr_interface_visible(ng, category: str, node_type: str):
@@ -196,6 +184,10 @@ class ACEDummyNodeFactory:
         for sock_type_str, sock_name in outputs:
             ng.interface.new_socket(sock_name, in_out='OUTPUT', socket_type=sock_type_str)
 
+        if node_is_native(category, node_type):
+            from .controllers import prepare_interface
+
+            prepare_interface(ng, node_def)
         with utils.logged_errors("factory.ACEDummyNodeFactory._build_group_content"):
             apply_socket_ranges(ng, category, node_type)
 
@@ -205,53 +197,59 @@ class ACEDummyNodeFactory:
     @staticmethod
     def _create_dummy_internals(ng, inputs_def, outputs_def, category, node_type):
         """Constructs the internal node graph logic using Bundle nodes."""
+        if node_is_native(category, node_type):
+            from .controllers import build_internals
+
+            build_internals(ng, registry_node_def(category, node_type), node_type)
+            arrange(ng)
+            ng["ace_internals"] = INTERNALS_VERSION
+            return
         input_node = ng.nodes.new('NodeGroupInput')
         output_node = ng.nodes.new('NodeGroupOutput')
         input_node.location = (-600, 0)
         output_node.location = (600, 0)
 
-        # CASE A: SOURCE MANAGEMENT
-        if category == 'source_mngmt':
+        role = node_role(category, node_type)
 
-            if node_type == 'src':
-                # Logic: Object Info (Proxy) -> Combine Bundle -> Group Output
+        # CASE A: SOURCE
+        if role == ROLE_SOURCE:
+            # Logic: Object Info (Proxy) -> Combine Bundle -> Group Output
 
-                if not any(s.name == "Proxy Object" for s in ng.interface.items_tree):
-                    ng.interface.new_socket("Proxy Object", in_out='INPUT', socket_type='NodeSocketObject')
+            if not any(s.name == "Proxy Object" for s in ng.interface.items_tree):
+                ng.interface.new_socket("Proxy Object", in_out='INPUT', socket_type='NodeSocketObject')
 
-                obj_info = ng.nodes.new('GeometryNodeObjectInfo')
-                obj_info.location = (-200, 0)
-                obj_info.transform_space = 'ORIGINAL'
-                obj_info.inputs['As Instance'].default_value = False
+            obj_info = ng.nodes.new('GeometryNodeObjectInfo')
+            obj_info.location = (-200, 0)
+            obj_info.transform_space = 'ORIGINAL'
+            obj_info.inputs['As Instance'].default_value = False
 
-                # Link Input (Proxy Object) -> Object Info
-                proxy_sock_idx = len(inputs_def)
-                ng.links.new(input_node.outputs[proxy_sock_idx], obj_info.inputs[0])
+            # Link Input (Proxy Object) -> Object Info
+            ng.links.new(input_node.outputs["Proxy Object"], obj_info.inputs[0])
 
-                bundle_node = ng.nodes.new('NodeCombineBundle')
-                bundle_node.bundle_items.new('GEOMETRY', "Proxy Geometry")
-                bundle_node.location = (200, 0)
+            bundle_node = ng.nodes.new('NodeCombineBundle')
+            bundle_node.bundle_items.new('GEOMETRY', "Proxy Geometry")
+            bundle_node.location = (200, 0)
 
-                ng.links.new(obj_info.outputs['Geometry'], bundle_node.inputs["Proxy Geometry"])
-                ng.links.new(bundle_node.outputs[0], output_node.inputs[0])
+            ng.links.new(obj_info.outputs['Geometry'], bundle_node.inputs["Proxy Geometry"])
+            ng.links.new(bundle_node.outputs[0], output_node.inputs[0])
 
-                # BPM and Beats per Bar: what the source writes on point 0 of its proxy.
-                from ...core.proxy.attributes import SOURCE_TEMPO_ATTRS
-                for out_idx, (attr_name, data_type) in enumerate(SOURCE_TEMPO_ATTRS.items(), start=1):
-                    named_attr = ng.nodes.new('GeometryNodeInputNamedAttribute')
-                    named_attr.data_type = data_type
-                    named_attr.inputs['Name'].default_value = attr_name
-                    named_attr.location = (-200, -200 * out_idx)
-                    sample_idx = ng.nodes.new('GeometryNodeSampleIndex')
-                    sample_idx.data_type = data_type
-                    sample_idx.domain = 'POINT'
-                    sample_idx.location = (200, -200 * out_idx)
-                    ng.links.new(obj_info.outputs['Geometry'], sample_idx.inputs['Geometry'])
-                    ng.links.new(named_attr.outputs[0], sample_idx.inputs['Value'])
-                    ng.links.new(sample_idx.outputs['Value'], output_node.inputs[out_idx])
+            # BPM and Beats per Bar: what the source writes on point 0 of its proxy.
+            from ...core.proxy.attributes import SOURCE_TEMPO_ATTRS
+            for out_idx, (attr_name, data_type) in enumerate(SOURCE_TEMPO_ATTRS.items(), start=1):
+                named_attr = ng.nodes.new('GeometryNodeInputNamedAttribute')
+                named_attr.data_type = data_type
+                named_attr.inputs['Name'].default_value = attr_name
+                named_attr.location = (-200, -200 * out_idx)
+                sample_idx = ng.nodes.new('GeometryNodeSampleIndex')
+                sample_idx.data_type = data_type
+                sample_idx.domain = 'POINT'
+                sample_idx.location = (200, -200 * out_idx)
+                ng.links.new(obj_info.outputs['Geometry'], sample_idx.inputs['Geometry'])
+                ng.links.new(named_attr.outputs[0], sample_idx.inputs['Value'])
+                ng.links.new(sample_idx.outputs['Value'], output_node.inputs[out_idx])
 
-        # CASE B: DELTA (Audio -> Audio)
-        elif category == 'delta':
+        # CASE B: SPLITTER (Audio -> Audio)
+        elif role == ROLE_SPLITTER:
             # Logic: Use Join Bundle to drive outputs
             
             if len(inputs_def) > 0:
@@ -261,8 +259,8 @@ class ACEDummyNodeFactory:
                     # Connect Input -> Join Bundle
                     ng.links.new(source_bundle, output_node.inputs[i])
 
-        # CASE C: STREAM (Audio -> Float/Vector)
-        elif category == 'stream':
+        # CASE C: MEASURE (Audio -> Float/Vector)
+        elif role == ROLE_MEASURE:
             # One Sample Index per non-bundle output; extra numeric controls feed (sum * 0) into the index
             # so their sockets stay active without changing the sampled value.
 
@@ -327,6 +325,7 @@ class ACEDummyNodeFactory:
 
             if len(inputs_def) > 0:
                 ng.links.new(input_node.outputs[0], sep_bundle.inputs[0])
+            frame_index = _frame_index_socket(ng, sep_bundle.outputs[0], index_driver_socket, (-220, -420))
 
             for out_idx in range(min(len(outputs_def), len(output_node.inputs))):
                 sock_type = str(outputs_def[out_idx][0] or "") if out_idx < len(outputs_def) else ""
@@ -346,119 +345,19 @@ class ACEDummyNodeFactory:
                 sample_idx.location = (220, 200 - (out_idx * 220))
                 sample_idx.data_type = target_type
                 sample_idx.domain = 'POINT'
+                sample_idx.clamp = True
 
                 ng.links.new(sep_bundle.outputs[0], sample_idx.inputs['Geometry'])
                 attr_socket_idx = attr_id_start_idx + out_idx
                 if attr_socket_idx < len(input_node.outputs):
                     ng.links.new(input_node.outputs[attr_socket_idx], named_attr.inputs['Name'])
                 ng.links.new(named_attr.outputs[0], sample_idx.inputs['Value'])
-                if index_driver_socket is not None:
-                    ng.links.new(index_driver_socket, sample_idx.inputs['Index'])
+                ng.links.new(frame_index, sample_idx.inputs['Index'])
                 ng.links.new(sample_idx.outputs['Value'], output_node.inputs[out_idx])
 
-        # CASE D: UTILITIES
-        elif category == 'utilities':
-
-            if node_type == 'preview_sink':
-                # Pure sink: one bundle input, no outputs.
-                pass
-
-            elif node_type == 'util_rolling_avg':
-                # Attribute ID input (string) — the auto-generated proxy attribute name.
-                if not any(s.name == "Attribute ID" for s in ng.interface.items_tree):
-                    ng.interface.new_socket("Attribute ID", in_out='INPUT', socket_type='NodeSocketString')
-                    ng.interface.items_tree["Attribute ID"].default_value = "ACE_undefined"
-
-                attr_id_idx = len(inputs_def)  # 2: after Value (0) and Window (1)
-
-                # (Value + Number of Frames) * 0: both inputs are consumed and the index stays 0.
-                math_add = ng.nodes.new('ShaderNodeMath')
-                math_add.operation = 'ADD'
-                math_add.location = (-560, -160)
-
-                math_mul = ng.nodes.new('ShaderNodeMath')
-                math_mul.operation = 'MULTIPLY'
-                math_mul.inputs[1].default_value = 0.0
-                math_mul.location = (-380, -160)
-
-                ng.links.new(input_node.outputs[0], math_add.inputs[0])  # Value  → Add A
-                ng.links.new(input_node.outputs[1], math_add.inputs[1])  # Frames → Add B
-                ng.links.new(math_add.outputs[0], math_mul.inputs[0])    # sum → × 0
-
-                obj_info = ng.nodes.new('GeometryNodeObjectInfo')
-                obj_info.transform_space = 'ORIGINAL'
-                obj_info.location = (-300, 0)
-                if 'As Instance' in obj_info.inputs:
-                    obj_info.inputs['As Instance'].default_value = False
-
-                named_attr = ng.nodes.new('GeometryNodeInputNamedAttribute')
-                named_attr.data_type = 'FLOAT'
-                named_attr.location = (-100, 150)
-
-                sample_idx = ng.nodes.new('GeometryNodeSampleIndex')
-                sample_idx.data_type = 'FLOAT'
-                sample_idx.domain = 'POINT'
-                sample_idx.location = (150, 0)
-
-                # A. ACE_Values → Object Info (Object)
-                obj_info.name = VALUES_READER_NODE
-                bind_values_object(ng)
-                # B. Object Info (Geometry) → Sample Index (Geometry)
-                ng.links.new(obj_info.outputs['Geometry'], sample_idx.inputs['Geometry'])
-                # C. Group Input (Attribute ID) → Named Attribute (Name)
-                ng.links.new(input_node.outputs[attr_id_idx], named_attr.inputs['Name'])
-                # D. Named Attribute → Sample Index (Value)
-                ng.links.new(named_attr.outputs[0], sample_idx.inputs['Value'])
-                # E. (Value + Number of Frames) × 0 → Sample Index (Index) — always 0
-                ng.links.new(math_mul.outputs[0], sample_idx.inputs['Index'])
-                # F. Sample Index (Value) → Group Output (Rolling Avg)
-                if len(outputs_def) > 0:
-                    ng.links.new(sample_idx.outputs['Value'], output_node.inputs[0])
-
-            elif node_type == 'stream_accumulator':
-                # Attribute ID input (string) — the auto-generated proxy attribute name.
-                if not any(s.name == "Attribute ID" for s in ng.interface.items_tree):
-                    ng.interface.new_socket("Attribute ID", in_out='INPUT', socket_type='NodeSocketString')
-                    ng.interface.items_tree["Attribute ID"].default_value = "ACE_undefined"
-
-                attr_id_idx = len(inputs_def)  # 1: after Value (0)
-
-                # Consume Value so the input is active, then force index 0 sampling.
-                math_mul = ng.nodes.new('ShaderNodeMath')
-                math_mul.operation = 'MULTIPLY'
-                math_mul.inputs[1].default_value = 0.0
-                math_mul.location = (-420, -160)
-                ng.links.new(input_node.outputs[0], math_mul.inputs[0])  # Value → × 0
-
-                obj_info = ng.nodes.new('GeometryNodeObjectInfo')
-                obj_info.transform_space = 'ORIGINAL'
-                obj_info.location = (-300, 0)
-                if 'As Instance' in obj_info.inputs:
-                    obj_info.inputs['As Instance'].default_value = False
-
-                named_attr = ng.nodes.new('GeometryNodeInputNamedAttribute')
-                named_attr.data_type = 'FLOAT'
-                named_attr.location = (-100, 150)
-
-                sample_idx = ng.nodes.new('GeometryNodeSampleIndex')
-                sample_idx.data_type = 'FLOAT'
-                sample_idx.domain = 'POINT'
-                sample_idx.location = (150, 0)
-
-                # A. ACE_Values → Object Info (Object)
-                obj_info.name = VALUES_READER_NODE
-                bind_values_object(ng)
-                # B. Object Info (Geometry) → Sample Index (Geometry)
-                ng.links.new(obj_info.outputs['Geometry'], sample_idx.inputs['Geometry'])
-                # C. Group Input (Attribute ID) → Named Attribute (Name)
-                ng.links.new(input_node.outputs[attr_id_idx], named_attr.inputs['Name'])
-                # D. Named Attribute → Sample Index (Value)
-                ng.links.new(named_attr.outputs[0], sample_idx.inputs['Value'])
-                # E. Value × 0 → Sample Index (Index) — always 0
-                ng.links.new(math_mul.outputs[0], sample_idx.inputs['Index'])
-                # F. Sample Index (Value) → Group Output (Accumulated)
-                if len(outputs_def) > 0:
-                    ng.links.new(sample_idx.outputs['Value'], output_node.inputs[0])
+        # CASE D: PREVIEW (pure sink: one bundle input, no outputs)
+        elif role == ROLE_PREVIEW:
+            pass
 
         # FALLBACK (unknown node type)
         else:
@@ -468,50 +367,56 @@ class ACEDummyNodeFactory:
                 ng.links.new(input_node.outputs[i], reroute.inputs[0])
                 if i < len(outputs_def):
                     ng.links.new(reroute.outputs[0], output_node.inputs[i])
+        arrange(ng)
+        ng["ace_internals"] = INTERNALS_VERSION
+        if role == ROLE_SOURCE:
+            source_menu.ensure_group(ng)
 
 
-VALUES_READER_NODE = "ACE Values"
+# Version of what the groups with real internals hold inside; a group built by another one is
+# rebuilt (internals only). 2: measures sample the frame's point of a baked proxy. 3: the
+# controllers' Simulation Zones. 4: every group is versioned, and laid out along its flow.
+INTERNALS_VERSION = 4
 
 
-def _values_reader(ng):
-    node = ng.nodes.get(VALUES_READER_NODE)
-    return node if str(getattr(node, "bl_idname", "") or "") == "GeometryNodeObjectInfo" else None
+def _frame_index_socket(ng, geometry_socket, driver_socket, location):
+    """The point to sample: floor(scene frame) - ACE_frame0 of the geometry (+ driver, which is 0).
 
-
-def _reads_values_object(ng) -> bool:
-    return _values_reader(ng) is not None
-
-
-def bind_values_object(ng, values_obj=None) -> bool:
-    """Point a value node's group at ACE_Values (created when missing); True when it changed.
-
-    The group is ACE's own; the user's trees only hold nodes using it.
+    A live proxy has one point and the Sample Index nodes clamp, so they read it at any frame;
+    a baked proxy has one point per frame from ACE_frame0 on.
     """
-    reader = _values_reader(ng)
-    if reader is None:
-        return False
-    if values_obj is None:
-        from ...core.proxy.manager import ACEProxyManager
+    from ...core.proxy.attributes import FRAME0_ATTR
 
-        try:
-            values_obj = ACEProxyManager.ensure_values_object()
-        except AttributeError:
-            return False  # restricted data access (registration): bound at the first compile
-    sock = reader.inputs.get("Object")
-    if sock is None or sock.default_value == values_obj:
-        return False
-    sock.default_value = values_obj
-    return True
-
-
-def bind_all_values_objects(values_obj) -> int:
-    """Point every value node group at *values_obj*; how many changed."""
-    changed = 0
-    for category, node_type in sorted(VALUE_NODE_KINDS):
-        ng = bpy.data.node_groups.get(ACEDummyNodeFactory.get_group_name(category, node_type))
-        if ng is not None and bind_values_object(ng, values_obj):
-            changed += 1
-    return changed
+    x, y = location
+    scene_time = ng.nodes.new('GeometryNodeInputSceneTime')
+    scene_time.location = (x - 400, y)
+    floor = ng.nodes.new('ShaderNodeMath')
+    floor.operation = 'FLOOR'
+    floor.location = (x - 200, y)
+    frame0_attr = ng.nodes.new('GeometryNodeInputNamedAttribute')
+    frame0_attr.data_type = 'INT'
+    frame0_attr.inputs['Name'].default_value = FRAME0_ATTR
+    frame0_attr.location = (x - 400, y - 160)
+    frame0 = ng.nodes.new('GeometryNodeSampleIndex')
+    frame0.data_type = 'INT'
+    frame0.domain = 'POINT'
+    frame0.location = (x - 200, y - 160)
+    offset = ng.nodes.new('ShaderNodeMath')
+    offset.operation = 'SUBTRACT'
+    offset.location = (x, y)
+    ng.links.new(scene_time.outputs['Frame'], floor.inputs[0])
+    ng.links.new(geometry_socket, frame0.inputs['Geometry'])
+    ng.links.new(frame0_attr.outputs[0], frame0.inputs['Value'])
+    ng.links.new(floor.outputs[0], offset.inputs[0])
+    ng.links.new(frame0.outputs['Value'], offset.inputs[1])
+    if driver_socket is None:
+        return offset.outputs[0]
+    plus_driver = ng.nodes.new('ShaderNodeMath')
+    plus_driver.operation = 'ADD'
+    plus_driver.location = (x + 180, y)
+    ng.links.new(offset.outputs[0], plus_driver.inputs[0])
+    ng.links.new(driver_socket, plus_driver.inputs[1])
+    return plus_driver.outputs[0]
 
 
 def register():

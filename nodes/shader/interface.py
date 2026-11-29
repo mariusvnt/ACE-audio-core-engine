@@ -1,9 +1,8 @@
 """Shader group interface: sockets ACE nodes expose and the checks that trigger a rebuild."""
 
-from ...vars import ACE_NODES
+from ...vars import ROLE_MEASURE, SOURCE_KIND, node_def as registry_node_def, node_is_native, node_role, writes_values
 from ... import utils
 from ..geometry.factory import ACEDummyNodeFactory
-from ..identity import VALUE_NODE_KINDS
 
 
 class ShaderGroupInterface:
@@ -43,10 +42,10 @@ class ShaderGroupInterface:
 
     @staticmethod
     def _numeric_control_names(category: str, node_type: str) -> tuple[str, ...]:
-        """Numeric control inputs of a stream node (e.g. Window), in declaration order."""
-        if str(category or "") != "stream":
+        """Numeric control inputs of a measure node (e.g. Window), in declaration order."""
+        if node_role(category, node_type) != ROLE_MEASURE:
             return ()
-        node_def = ACE_NODES.get("stream", {}).get("nodes", {}).get(str(node_type or ""), {})
+        node_def = registry_node_def(category, node_type)
         names = []
         for idx, (sock_type, sock_name) in enumerate(list(node_def.get("inputs", []) or [])):
             st = str(sock_type or "")
@@ -57,14 +56,8 @@ class ShaderGroupInterface:
 
     @staticmethod
     def _extra_inputs(category: str, node_type: str) -> tuple[tuple[str, str, str], ...]:
-        if category == "stream":
-            stream_nodes = (
-                ACE_NODES.get("stream", {}).get("nodes", {})
-                if isinstance(ACE_NODES.get("stream", {}), dict)
-                else {}
-            )
-            node_def = stream_nodes.get(str(node_type or ""), {}) if isinstance(stream_nodes, dict) else {}
-            outputs = list(node_def.get("outputs", [])) if isinstance(node_def, dict) else []
+        if node_role(category, node_type) == ROLE_MEASURE:
+            outputs = list(registry_node_def(category, node_type).get("outputs", []))
             value_output_count = max(
                 1,
                 sum(1 for sock_type, _sock_name in outputs if "Bundle" not in str(sock_type or "")),
@@ -79,15 +72,13 @@ class ShaderGroupInterface:
                     )
                 )
             return tuple(specs)
-        if category == "source_mngmt" and node_type == "src":
+        if (category, node_type) == SOURCE_KIND:
             return (("NodeSocketString", "Proxy Object", ""),)
-        if (category, node_type) in VALUE_NODE_KINDS:
-            return (("NodeSocketString", "Attribute ID", "ACE_undefined"),)
         return ()
 
     @classmethod
     def _attr_socket_names(cls, category: str, node_type: str) -> tuple[str, ...]:
-        if category == "stream":
+        if node_role(category, node_type) == ROLE_MEASURE:
             return tuple(
                 str(sock_name)
                 for _sock_type, sock_name, _default in cls._extra_inputs(category, node_type)
@@ -96,12 +87,8 @@ class ShaderGroupInterface:
 
     @staticmethod
     def _is_property_output_node(category: str, node_type: str) -> bool:
-        cat = str(category or "")
-        typ = str(node_type or "")
-        return bool(
-            cat == "stream"
-            or (cat == "utilities" and typ in {"util_rolling_avg", "stream_accumulator"})
-        )
+        """Its value outputs read scene properties: a measurement's, or a controller's read back from the mirror."""
+        return writes_values(category, node_type) or node_is_native(category, node_type)
 
     @staticmethod
     def _expected_attribute_output_indices(node_def) -> tuple[int, ...]:
@@ -204,7 +191,7 @@ class ShaderGroupInterface:
             return True
         if not expected_inputs.issubset(set(inputs.keys())) or not expected_outputs.issubset(set(outputs.keys())):
             return True
-        if str(category or "") == "stream" and set(inputs.keys()) - expected_inputs:
+        if node_role(category, node_type) == ROLE_MEASURE and set(inputs.keys()) - expected_inputs:
             # An input the definition no longer declares (e.g. a removed control).
             return True
         for sock_name, expected_type in expected_input_types.items():
@@ -218,35 +205,6 @@ class ShaderGroupInterface:
             has_output = any(getattr(node, "type", "") == "GROUP_OUTPUT" for node in ng.nodes)
             if not has_input or not has_output:
                 return True
-            allow_math_nodes = bool(cls._numeric_control_names(category, node_type))
-            for node in ng.nodes:
-                bl_idname = str(getattr(node, "bl_idname", "") or "")
-                node_type_name = str(getattr(node, "type", "") or "")
-                # Bundle manipulation nodes crash Cycles' ShaderNodesInliner.
-                if bl_idname in {"NodeSeparateBundle", "NodeCombineBundle"}:
-                    return True
-                if node_type_name in {"SEPARATE_BUNDLE", "COMBINE_BUNDLE"}:
-                    return True
-                if (not allow_math_nodes) and bl_idname in {"ShaderNodeMath", "ShaderNodeVectorMath"}:
-                    return True
-                if (not allow_math_nodes) and node_type_name in {"MATH", "VECTOR_MATH"}:
-                    return True
-            # A bundle socket wired to a non-bundle output means a bad build.
-            for node in ng.nodes:
-                if str(getattr(node, "type", "") or "") != "GROUP_OUTPUT":
-                    continue
-                for inp in getattr(node, "inputs", []) or []:
-                    inp_type = str(getattr(inp, "type", "") or "").upper()
-                    if inp_type in ("BUNDLE", "CUSTOM", ""):
-                        continue
-                    for link in getattr(inp, "links", []) or []:
-                        from_sock = getattr(link, "from_socket", None)
-                        if from_sock is None:
-                            continue
-                        from_type = str(getattr(from_sock, "type", "") or "").upper()
-                        if from_type in ("BUNDLE", "CUSTOM"):
-                            return True
-
             # Values come from scene properties: View Layer Attribute nodes reading the group's names.
             readers = sorted(
                 str(getattr(node, "attribute_name", "") or "")
@@ -261,18 +219,6 @@ class ShaderGroupInterface:
                 if str(getattr(node, "bl_idname", "") or "") == "ShaderNodeAttribute"
             ):
                 return True
-            # Every non-bundle output of a property node must be driven by its value.
-            is_property_node = cls._is_property_output_node(category, node_type)
-            if is_property_node:
-                for node in ng.nodes:
-                    if str(getattr(node, "type", "") or "") != "GROUP_OUTPUT":
-                        continue
-                    for inp in getattr(node, "inputs", []) or []:
-                        inp_type = str(getattr(inp, "type", "") or "").upper()
-                        if inp_type in ("BUNDLE", "CUSTOM", ""):
-                            continue
-                        if not list(getattr(inp, "links", []) or []):
-                            return True
         except Exception as exc:
             utils.note_swallowed("interface.ShaderGroupInterface._node_group_needs_refresh#2", exc)
             return True

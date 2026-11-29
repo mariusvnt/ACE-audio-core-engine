@@ -1,9 +1,11 @@
 """Architectural rules (ARCHITECTURE.md §1, §6, §7), checked by behaviour."""
 
+import _thread
 import os
 import subprocess
 import sys
 import textwrap
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -163,6 +165,50 @@ class TestEngineInvariants(unittest.TestCase):
         with mock.patch.object(self.bpy.app, "is_job_running", lambda _job: False):
             self.assertFalse(self.Engine._unsafe_for_handler_writes(unlocked))
 
+    def test_a_job_thread_writes_only_while_the_interface_is_locked(self):
+        # A render with Lock Interface on, and a bake started from its button, call the frame
+        # handlers on a thread of Blender's (a dummy thread to Python): they may write while the
+        # interface is locked. ACE's own threads never may, and the timers wait for the job.
+        utils = self.ae.utils
+        scene = types.SimpleNamespace(render=types.SimpleNamespace(use_lock_interface=True))
+
+        def run(fn, blender_thread):
+            out, done = {}, threading.Event()
+
+            def body():
+                try:
+                    out["value"] = fn()
+                except Exception as exc:
+                    out["error"] = exc
+                finally:
+                    done.set()
+
+            if blender_thread:
+                _thread.start_new_thread(body, ())
+            else:
+                threading.Thread(target=body, daemon=True).start()
+            self.assertTrue(done.wait(5.0))
+            return out
+
+        def frame_write():
+            utils.assert_main_thread("test", job_thread_ok=True)
+            return self.Engine._unsafe_for_handler_writes(scene)
+
+        def structural_write():
+            utils.assert_main_thread("test")
+
+        wm = self.bpy.context.window_manager
+        wm.is_interface_locked = True
+        self.assertEqual(run(frame_write, blender_thread=True), {"value": False})
+        self.assertIsInstance(run(structural_write, blender_thread=True).get("error"), RuntimeError)
+        self.assertIsInstance(run(frame_write, blender_thread=False).get("error"), RuntimeError)
+        self.assertFalse(utils.on_locked_job_thread())  # the main thread is not a job's
+        with mock.patch.object(self.Engine, "ensure_instance", side_effect=AssertionError("a timer wrote")):
+            self.assertEqual(self.handlers_mod.auto_compile_timer(), 0.25)
+        wm.is_interface_locked = False
+        self.assertIsInstance(run(frame_write, blender_thread=True).get("error"), RuntimeError)
+        self.assertTrue(run(lambda: self.Engine._unsafe_for_handler_writes(scene), blender_thread=True)["value"])
+
 
 @unittest.skipIf(np is None, "numpy unavailable in this environment")
 class TestAmbiguousCompilePruning(unittest.TestCase):
@@ -180,11 +226,11 @@ class TestAmbiguousCompilePruning(unittest.TestCase):
         node = self.abs_mod.ACEAbstractNode
         link = self.abs_mod.ACEAbstractLink
         nodes = {
-            "src_a": node("src_a", "A", "source_mngmt", "src", root_sources={"a"}),
-            "src_b": node("src_b", "B", "source_mngmt", "src", root_sources={"b"}),
-            "rms_a": node("rms_a", "RMS A", "stream", "rms", root_sources={"a"}),
-            "mix": node("mix", "Mix", "delta", "frequency_splitter", root_sources={"a", "b"}),
-            "rms_mix": node("rms_mix", "RMS Mix", "stream", "rms", root_sources={"a", "b"}),
+            "src_a": node("src_a", "A", "input", "src", root_sources={"a"}),
+            "src_b": node("src_b", "B", "input", "src", root_sources={"b"}),
+            "rms_a": node("rms_a", "RMS A", "audio", "rms", root_sources={"a"}),
+            "mix": node("mix", "Mix", "audio", "frequency_splitter", root_sources={"a", "b"}),
+            "rms_mix": node("rms_mix", "RMS Mix", "audio", "rms", root_sources={"a", "b"}),
         }
         links = [
             link("src_a", "rms_a", 0, 0),
@@ -263,11 +309,10 @@ class TestNodeIdentity(unittest.TestCase):
     def test_kind_comes_from_the_group_name_and_variants(self):
         tree = _Tree(1)
         cases = {
-            ".ACE_stream_loudness": ("stream", "loudness"),
-            ".ACE_SHADER_stream_stereo": ("stream", "stereo"),
-            ".ACE_stream_stereo_vector": ("stream", "stereo_vector"),
-            ".ACE_delta_frequency_splitter_4": ("delta", "frequency_splitter"),
-            ".ACE_stream_loudness.001": ("stream", "loudness"),
+            ".ACE_audio_loudness": ("audio", "loudness"),
+            ".ACE_SHADER_audio_stereo": ("audio", "stereo"),
+            ".ACE_audio_frequency_splitter_4": ("audio", "frequency_splitter"),
+            ".ACE_audio_loudness.001": ("audio", "loudness"),
             "My Group": ("", ""),
         }
         for group_name, kind in cases.items():
@@ -275,10 +320,10 @@ class TestNodeIdentity(unittest.TestCase):
 
     def test_id_follows_tree_and_name_and_nothing_is_written(self):
         tree_a, tree_b = _Tree(1), _Tree(2)
-        node = self._node("Loudness", ".ACE_stream_loudness", tree_a)
-        twin = self._node("Loudness", ".ACE_stream_loudness", tree_b)
+        node = self._node("Loudness", ".ACE_audio_loudness", tree_a)
+        twin = self._node("Loudness", ".ACE_audio_loudness", tree_b)
         node_id = self.identity.node_id(node)
-        self.assertTrue(node_id.startswith("ACE_stream_loudness_"))
+        self.assertTrue(node_id.startswith("ACE_audio_loudness_"))
         self.assertEqual(node_id, self.identity.node_id(node))
         self.assertNotEqual(node_id, self.identity.node_id(twin))
         self.assertIs(self.identity.find_node(tree_a, node_id), node)

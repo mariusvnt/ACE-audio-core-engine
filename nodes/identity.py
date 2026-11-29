@@ -1,8 +1,8 @@
 """Who an ACE node is, read from the node without storing anything on it.
 
 - **Kind** (category, type): from the group the node uses. An ACE group either
-  has the canonical name of its kind (``.ACE_stream_loudness``,
-  ``.ACE_SHADER_stream_loudness`` and variants such as ``..._4``) or carries
+  has the canonical name of its kind (``.ACE_audio_loudness``,
+  ``.ACE_SHADER_audio_loudness`` and variants such as ``..._4``) or carries
   ``ace_kind`` (the shader sink and source groups, whose names are their own).
 - **Id**: ``ACE_<category>_<type>_<hash>`` of where the node is used: the root
   tree (and the values its owner binds), the groups entered, and the node's
@@ -14,17 +14,13 @@
 
 import hashlib
 
-from ..vars import ACE_NODES
+from ..vars import ACE_NODES, node_def, node_is_native, value_outputs, writes_values
 from .. import utils
 
 PREFIX = "ACE_"
 KIND_KEY = "ace_kind"
 SINK_NAMES_KEY = "ace_sink_names"
 SOURCE_ID_KEY = "ace_source_id"
-# Nodes fed a value, not audio: they have no bundle to carry a source's proxy, so their
-# values go to one mesh for the whole file, which their groups read.
-VALUE_NODE_KINDS = frozenset({("utilities", "util_rolling_avg"), ("utilities", "stream_accumulator")})
-VALUES_OBJECT_NAME = "ACE_Values"
 # What a new stream group's Attribute ID sockets hold until the add menu names them.
 PLACEHOLDER_NAMES = frozenset({"ACE_undefined"} | {f"ACE_undefined_{i}" for i in range(2, 9)})
 
@@ -67,7 +63,7 @@ def group_kind(group) -> tuple[str, str]:
         kinds = _canonical_kinds()
         if body in kinds:
             return kinds[body]
-        # A variant (".ACE_delta_frequency_splitter_4", a copy's ".001"): the longest kind it extends.
+        # A variant (".ACE_audio_frequency_splitter_4", a copy's ".001"): the longest kind it extends.
         best = ""
         for token in kinds:
             if len(token) > len(best) and body.startswith(token) and body[len(token)] in "_.":
@@ -142,18 +138,18 @@ def ace_nodes(tree):
 
 def is_output_kind(category: str, node_type: str) -> bool:
     """Nodes whose values ACE writes for Blender to read."""
-    return category == "stream" or (category, node_type) in (
-        ("utilities", "util_rolling_avg"),
-        ("utilities", "stream_accumulator"),
-    )
+    return writes_values(category, node_type)
 
 
-def value_outputs(category: str, node_type: str) -> list[tuple[int, str]]:
-    """(output index, output name) of each value an output node writes."""
-    if not is_output_kind(category, node_type):
-        return []
-    outputs = ACE_NODES[category]["nodes"][node_type].get("outputs", [])
-    return [(idx, str(name)) for idx, (sock_type, name) in enumerate(outputs) if "Bundle" not in str(sock_type)]
+def node_value_outputs(category: str, node_type: str, tree_bl_idname: str = "") -> list[tuple[int, str]]:
+    """(output index, output name) of each value a node writes where its tree reads it.
+
+    A measurement's everywhere; a controller's in a shader tree only, where ACE reads it back
+    from the Geometry Nodes copy that computes it (nodes/shader/mirror.py).
+    """
+    if tree_bl_idname == "ShaderNodeTree" and node_is_native(category, node_type):
+        return [(idx, str(name)) for idx, (_sock_type, name) in enumerate(node_def(category, node_type).get("outputs", []))]
+    return value_outputs(category, node_type)
 
 
 def attribute_socket_name(slot: int) -> str:
@@ -169,11 +165,11 @@ def usable_sink_name(name) -> bool:
 def sink_names(node) -> dict[int, str]:
     """Output index -> sink name, as the user's tree holds them; placeholders left out."""
     category, node_type = node_kind(node)
-    outputs = value_outputs(category, node_type)
+    group = getattr(node, "node_tree", None)
+    outputs = node_value_outputs(category, node_type, str(getattr(group, "bl_idname", "") or ""))
     if not outputs:
         return {}
     names: dict[int, str] = {}
-    group = getattr(node, "node_tree", None)
     stored = None
     with utils.logged_errors("identity.sink_names"):
         stored = group.get(SINK_NAMES_KEY) if group is not None else None
@@ -212,10 +208,10 @@ def new_sink_name(output_name: str, taken) -> str:
             return name
 
 
-def source_tempo_props(source_id: str) -> tuple[str, str]:
-    """The scene properties that hold a source's BPM and Beats per Bar for shaders."""
+def source_tempo_props(source_id: str) -> tuple[str, str, str]:
+    """The scene properties that hold a source's BPM, Beats per Bar and Downbeat for shaders."""
     token = str(source_id or "").rsplit("_", 1)[-1] or "src"
-    return f"{PREFIX}bpm_{token}", f"{PREFIX}bpb_{token}"
+    return f"{PREFIX}bpm_{token}", f"{PREFIX}bpb_{token}", f"{PREFIX}db_{token}"
 
 
 def parsed_node(node) -> dict | None:

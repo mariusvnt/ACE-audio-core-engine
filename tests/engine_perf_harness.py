@@ -342,13 +342,15 @@ def _build_engine_graph(ae, atr, abs_mod, operator_count: int, parallel_mode: st
     graph.file_source_task_ids = ["src_node"]
     graph.live_source_task_ids = []
 
+    # Measurement kinds of the registry, so the offload policy treats them as it would in a scene.
+    # Only stateless ones, which are all offloaded: a stateful node (Transient) stays on the main
+    # thread, where it would compete for the GIL with the stand-in worker thread below, which real
+    # worker processes do not, and the DSP ratio would measure that instead of the offload.
     stream_types = (
-        ("rms", atr.RMSTask),
-        ("pitch", atr.PitchTask),
-        ("brightness", atr.BrightnessTask),
-        ("transient", atr.TransientTask),
-        ("stereo_width", atr.StereoWidthTask),
-        ("stereo_balance", atr.StereoBalanceTask),
+        ("loudness", atr.RMSLoudnessTask, {"mode": "rms"}),
+        ("pitch", atr.PitchTask, {}),
+        ("brightness", atr.BrightnessTask, {}),
+        ("stereo", atr.StereoTask, {}),
     )
 
     abstract_tree = abs_mod.ACEAbstractTree()
@@ -356,7 +358,7 @@ def _build_engine_graph(ae, atr, abs_mod, operator_count: int, parallel_mode: st
         abs_mod.ACEAbstractNode(
             id="src_node",
             name="Source",
-            category="source_mngmt",
+            category="input",
             type="src",
             parameters={},
         )
@@ -365,9 +367,9 @@ def _build_engine_graph(ae, atr, abs_mod, operator_count: int, parallel_mode: st
     output_attr_keys: List[str] = []
     output_defs: Dict[str, Dict[str, Any]] = {}
     for idx in range(int(max(operator_count, 1))):
-        stype, cls = stream_types[idx % len(stream_types)]
+        stype, cls, params = stream_types[idx % len(stream_types)]
         node_id = f"{stype}_{idx}"
-        task = cls(node_id, {}, block_size=graph.block_size)
+        task = cls(node_id, dict(params), block_size=graph.block_size)
         task.connect_input(0, source_task, 0)
         graph.tasks[node_id] = task
         attr_key = f"{node_id}:0"
@@ -377,9 +379,9 @@ def _build_engine_graph(ae, atr, abs_mod, operator_count: int, parallel_mode: st
             abs_mod.ACEAbstractNode(
                 id=node_id,
                 name=node_id,
-                category="stream",
+                category="audio",
                 type=stype,
-                parameters={},
+                parameters=dict(params),
             )
         )
         abstract_tree.add_link(abs_mod.ACEAbstractLink("src_node", node_id, 0, 0))
@@ -460,7 +462,7 @@ def _build_sla_engine_graph(ae, atr, abs_mod, parallel_mode: str):
             abs_mod.ACEAbstractNode(
                 id=src_node_id,
                 name=src_node_id,
-                category="source_mngmt",
+                category="input",
                 type="src",
                 parameters={},
             )
@@ -475,7 +477,7 @@ def _build_sla_engine_graph(ae, atr, abs_mod, parallel_mode: str):
             abs_mod.ACEAbstractNode(
                 id=split_id,
                 name=split_id,
-                category="delta",
+                category="audio",
                 type="frequency_splitter",
                 parameters=split_params,
             )
@@ -494,7 +496,7 @@ def _build_sla_engine_graph(ae, atr, abs_mod, parallel_mode: str):
                 abs_mod.ACEAbstractNode(
                     id=stream_id,
                     name=stream_id,
-                    category="stream",
+                    category="audio",
                     type="rms",
                     parameters={},
                 )
@@ -512,7 +514,7 @@ def _build_sla_engine_graph(ae, atr, abs_mod, parallel_mode: str):
                 abs_mod.ACEAbstractNode(
                     id=preview_id,
                     name=preview_id,
-                    category="utilities",
+                    category="output",
                     type="preview_sink",
                     parameters={"preview_enabled": True},
                 )
@@ -592,6 +594,8 @@ def _run_engine_benchmark(
     bpy_mod = sys.modules.get("bpy")
     prev_context_scene = getattr(getattr(bpy_mod, "context", None), "scene", None) if bpy_mod else None
     ae.ACEAudioEngine._is_animation_playing = staticmethod(lambda: bool(preview_playing))
+    original_is_timeline_moving = ae.ACEAudioEngine._is_timeline_moving
+    ae.ACEAudioEngine._is_timeline_moving = staticmethod(lambda: True)  # the harness plays the timeline
     frame_pace_hz = float(os.environ.get("ACE_ENGINE_PERF_FRAME_PACE_HZ", str(ENGINE_PERF_DEFAULT_FRAME_PACE_HZ)) or ENGINE_PERF_DEFAULT_FRAME_PACE_HZ)
     frame_interval_s = (1.0 / frame_pace_hz) if frame_pace_hz > 0.0 else 0.0
     drain_timeout_s = float(os.environ.get("ACE_ENGINE_PERF_DRAIN_TIMEOUT_S", str(ENGINE_PERF_DEFAULT_DRAIN_TIMEOUT_S)) or ENGINE_PERF_DEFAULT_DRAIN_TIMEOUT_S)
@@ -772,6 +776,7 @@ def _run_engine_benchmark(
         return result
     finally:
         ae.ACEAudioEngine._is_animation_playing = original_is_animation_playing
+        ae.ACEAudioEngine._is_timeline_moving = original_is_timeline_moving
         if mode == "processes_dsp":
             engine.parallel.submit_graph_job = original_submit  # type: ignore[assignment]
             engine.parallel.values_for_frame = original_values_for_frame  # type: ignore[assignment]

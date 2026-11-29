@@ -50,10 +50,10 @@ class TestParallelDSP(unittest.TestCase):
     def _two_source_graph_ir(self):
         return {
             "nodes": {
-                "src_a": {"category": "source_mngmt", "type": "src", "parameters": {}},
-                "src_b": {"category": "source_mngmt", "type": "src", "parameters": {}},
-                "rms_a": {"category": "stream", "type": "loudness", "parameters": {"mode": "rms"}},
-                "rms_b": {"category": "stream", "type": "loudness", "parameters": {"mode": "rms"}},
+                "src_a": {"category": "input", "type": "src", "parameters": {}},
+                "src_b": {"category": "input", "type": "src", "parameters": {}},
+                "rms_a": {"category": "audio", "type": "loudness", "parameters": {"mode": "rms"}},
+                "rms_b": {"category": "audio", "type": "loudness", "parameters": {"mode": "rms"}},
             },
             "links": [
                 ("src_a", 0, "rms_a", 0),
@@ -73,9 +73,9 @@ class TestParallelDSP(unittest.TestCase):
     def _dual_stream_graph_ir(self):
         return {
             "nodes": {
-                "src_a": {"category": "source_mngmt", "type": "src", "parameters": {}},
-                "rms": {"category": "stream", "type": "loudness", "parameters": {"mode": "rms"}},
-                "bright": {"category": "stream", "type": "brightness", "parameters": {}},
+                "src_a": {"category": "input", "type": "src", "parameters": {}},
+                "rms": {"category": "audio", "type": "loudness", "parameters": {"mode": "rms"}},
+                "bright": {"category": "audio", "type": "brightness", "parameters": {}},
             },
             "links": [
                 ("src_a", 0, "rms", 0),
@@ -94,9 +94,9 @@ class TestParallelDSP(unittest.TestCase):
     def _lufs_stream_graph_ir(self):
         return {
             "nodes": {
-                "src_a": {"category": "source_mngmt", "type": "src", "parameters": {}},
+                "src_a": {"category": "input", "type": "src", "parameters": {}},
                 "lufs": {
-                    "category": "stream",
+                    "category": "audio",
                     "type": "loudness",
                     "parameters": {"mode": "lufs", "window_size": 0.4},
                 },
@@ -116,8 +116,8 @@ class TestParallelDSP(unittest.TestCase):
     def _peak_stream_graph_ir(self):
         return {
             "nodes": {
-                "src_a": {"category": "source_mngmt", "type": "src", "parameters": {}},
-                "peak": {"category": "stream", "type": "loudness", "parameters": {"mode": "peak"}},
+                "src_a": {"category": "input", "type": "src", "parameters": {}},
+                "peak": {"category": "audio", "type": "loudness", "parameters": {"mode": "peak"}},
             },
             "links": [
                 ("src_a", 0, "peak", 0),
@@ -134,9 +134,9 @@ class TestParallelDSP(unittest.TestCase):
     def _splitter_stream_graph_ir(self):
         return {
             "nodes": {
-                "src_a": {"category": "source_mngmt", "type": "src", "parameters": {}},
-                "split": {"category": "delta", "type": "frequency_splitter", "parameters": {}},
-                "rms": {"category": "stream", "type": "loudness", "parameters": {"mode": "rms"}},
+                "src_a": {"category": "input", "type": "src", "parameters": {}},
+                "split": {"category": "audio", "type": "frequency_splitter", "parameters": {}},
+                "rms": {"category": "audio", "type": "loudness", "parameters": {"mode": "rms"}},
             },
             "links": [
                 ("src_a", 0, "split", 0),
@@ -148,26 +148,6 @@ class TestParallelDSP(unittest.TestCase):
             },
             "output_specs": {
                 "rms:0": {"node_id": "rms", "socket_idx": 0, "attr_type": "FLOAT"},
-            },
-        }
-
-    def _stream_accumulator_graph_ir(self):
-        return {
-            "nodes": {
-                "src_a": {"category": "source_mngmt", "type": "src", "parameters": {}},
-                "rms": {"category": "stream", "type": "loudness", "parameters": {"mode": "rms"}},
-                "accum": {"category": "utilities", "type": "stream_accumulator", "parameters": {}},
-            },
-            "links": [
-                ("src_a", 0, "rms", 0),
-                ("rms", 0, "accum", 0),
-            ],
-            "source_node_ids": ["src_a"],
-            "source_ir": {
-                "src_a": {"sample_rate": 48000, "lineage": ["src_a"], "spectrum_token": ["src_a"]},
-            },
-            "output_specs": {
-                "accum:0": {"node_id": "accum", "socket_idx": 0, "attr_type": "FLOAT"},
             },
         }
 
@@ -297,8 +277,8 @@ class TestParallelDSP(unittest.TestCase):
 
     def test_worker_rejects_out_of_range_output_socket(self):
         ir = self._splitter_stream_graph_ir()
-        ir["links"][0] = ("src_a", 3, "split", 0)  # Source has outputs 0..2
-        with self.assertRaisesRegex(ValueError, "has 3 output"):
+        ir["links"][0] = ("src_a", 4, "split", 0)  # Source has outputs 0..3
+        with self.assertRaisesRegex(ValueError, "has 4 output"):
             self.pds.evaluate_parallel_job(self._job_for(ir, "digest_bad_socket"))
 
     def test_worker_warm_up_builds_every_stream_task(self):
@@ -362,40 +342,6 @@ class TestParallelDSP(unittest.TestCase):
         self.assertTrue(np.isfinite(float(values["peak:0"])))
         self.assertGreaterEqual(float(values["peak:0"]), 0.0)
         self.assertLessEqual(float(values["peak:0"]), 1.0)
-
-    def test_worker_stream_accumulator_persists_state_and_resets_on_rewind(self):
-        n = 256
-        mono = np.ones(n, dtype=np.float32)
-        base_job = {
-            "generation_id": 1006,
-            "graph_uid": "stream_accum_graph",
-            "block_size": n,
-            "sample_rate": 48000,
-            "graph_ir_digest": "digest_stream_accum",
-            "graph_ir": self._stream_accumulator_graph_ir(),
-            "source_chunks": {
-                "src_a": {"mono": mono, "sample_rate": 48000, "latency_ms": 0.0},
-            },
-        }
-
-        def _run(frame_id: int, job_key: str) -> float:
-            payload = dict(base_job)
-            payload["frame_id"] = int(frame_id)
-            payload["job_key"] = str(job_key)
-            out = self.pds.evaluate_parallel_job(payload)
-            values = dict(out.get("values", {}) or {})
-            self.assertIn("accum:0", values)
-            return float(values["accum:0"])
-
-        v1 = _run(1, "stream_accum_graph:f1:j1")
-        v2 = _run(2, "stream_accum_graph:f2:j1")
-        v3 = _run(3, "stream_accum_graph:f3:j1")
-        v1_rewind = _run(1, "stream_accum_graph:f1:j2")
-
-        self.assertAlmostEqual(v1, 1.0, places=5)
-        self.assertAlmostEqual(v2, 2.0, places=5)
-        self.assertAlmostEqual(v3, 3.0, places=5)
-        self.assertAlmostEqual(v1_rewind, 1.0, places=5)
 
     def test_shared_memory_payload_resolution_reuses_worker_cache(self):
         if not bool(getattr(self.pds, "_SHARED_MEMORY_AVAILABLE", False)):

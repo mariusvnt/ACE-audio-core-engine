@@ -10,6 +10,7 @@ from ....properties import ACEAudioSource
 from ...abstract_tree import ACEAbstractTree
 from ...id_management import ACEIdManager
 from ...proxy.manager import ACEProxyManager
+from ... import sequencer
 from ..common import FRONTEND_KIND_SHADER, _ACECompiledFrontendSnapshot, close_task
 from .graph_build import GraphBuild
 from .required_nodes import RequiredNodes
@@ -34,6 +35,9 @@ class _CompileContext:
     manual_preview_winner_id: Any
     has_manual_preview: Any
     sink_writes_allowed: Any
+    sequencer_source_ids: Any = frozenset()  # sources with a Sequencer strip: Blender plays them
+
+
 class GraphCompiler(SampleRates, RequiredNodes, GraphBuild):
     """Compile scene frontends into per-source runtime task graphs."""
 
@@ -130,8 +134,8 @@ class GraphCompiler(SampleRates, RequiredNodes, GraphBuild):
         self.engine.signal_of = dict(signal_set.signal_of)
         self.engine.abstract_tree_ref = abstract_tree
         self.engine.writer = ACEProxyManager(abstract_tree)
-        self._prepare_values_object(blender_scene, abstract_tree, sink_writes_allowed)
         manual_preview_winner_id, has_manual_preview = self._resolve_preview_winner(abstract_tree)
+        self.engine.sequencer_source_ids = sequencer.tagged_source_ids(blender_scene)
         ctx = _CompileContext(
             abstract_tree=abstract_tree,
             blender_scene=blender_scene,
@@ -146,6 +150,7 @@ class GraphCompiler(SampleRates, RequiredNodes, GraphBuild):
             manual_preview_winner_id=manual_preview_winner_id,
             has_manual_preview=has_manual_preview,
             sink_writes_allowed=sink_writes_allowed,
+            sequencer_source_ids=self.engine.sequencer_source_ids,
         )
         for runtime in source_runtime:
             self._build_source_graph(ctx, runtime)
@@ -159,32 +164,15 @@ class GraphCompiler(SampleRates, RequiredNodes, GraphBuild):
                 "WARNING",
                 min_interval=5.0,
             )
-        self.engine.bake._prune_bake_cache(
-            sources, {uid: graph.signal_signature for uid, graph in self.engine.graphs.items()}
-        )
         if self.engine.writer is not None and sink_writes_allowed:
             self._prune_stale_scene_properties(blender_scene, sources)
-            with utils.logged_errors("compiler.GraphCompiler.layout_values_object"):
-                self.engine.writer.layout_values_object(list(self.engine.graphs.values()))
+            # The bakes, laid out onto what the frontends read (core/bake_store.py).
+            self.engine.bake.after_compile(sources, blender_scene)
+            # A band preview plays alone: the strips of the sources go quiet meanwhile.
+            with utils.logged_errors("compiler.GraphCompiler._compile_signals#sequencer"):
+                sequencer.apply_preview_mute(blender_scene, self.engine)
 
         self._last_compile_time = time.time()
-
-    def _prepare_values_object(self, scene, signal_tree, writes_allowed: bool) -> None:
-        """ACE_Values, when a value node needs it or it exists, and the value groups reading it."""
-        from ....nodes.geometry.factory import bind_all_values_objects
-        from ....nodes.identity import VALUE_NODE_KINDS, VALUES_OBJECT_NAME
-
-        obj = bpy.data.objects.get(VALUES_OBJECT_NAME)
-        needed = any(
-            (node.category, node.type) in VALUE_NODE_KINDS and node.frontend_kind != FRONTEND_KIND_SHADER
-            for node in signal_tree.nodes.values()
-        )
-        if writes_allowed and (needed or obj is not None):
-            with utils.logged_errors("compiler.GraphCompiler._prepare_values_object"):
-                obj = ACEProxyManager.ensure_values_object(scene)
-                bind_all_values_objects(obj)
-        if obj is not None:
-            self.engine.writer.values_object_name = str(obj.name)
 
     def _resolve_sources(self, blender_scene, sources, fallback_sr, engine_settings, fps, timeslice_mode):
         """Proxy name, sample rate and block size per source, and a lookup by uid and proxy name."""
@@ -264,6 +252,9 @@ class GraphCompiler(SampleRates, RequiredNodes, GraphBuild):
                         if str(getattr(binding, "sink_kind", "") or "") == "SCENE_PROPERTY":
                             active.add(str(getattr(binding, "target_data_name", "") or ""))
             keep = {name for s in sources for name in source_tempo_props(str(getattr(s, "stable_id", "") or ""))}
+            from ....nodes.shader.mirror import controller_sink_names
+
+            keep |= controller_sink_names(scene)  # written by mirror.read_back, read by shader controllers
             self.engine.writer.prune_scene_properties(scene, active, keep=keep)
 
     def _block_size_resolver(self, fps, source_sr, source_type, graph):
@@ -292,14 +283,31 @@ class GraphCompiler(SampleRates, RequiredNodes, GraphBuild):
             if proxy is not None and getattr(source, "stable_id", ""):
                 with utils.logged_errors("compiler.GraphCompiler.compile_scene_frontends#mark"):
                     ACEProxyManager._mark_proxy(proxy, source.stable_id)
+        with utils.logged_errors("compiler.GraphCompiler.compile_scene_frontends#source_menu"):
+            from ....nodes.source_menu import sync_all
+
+            sync_all(scene)  # a pick no depsgraph update has applied yet, before the read
         frontends = self.engine.frontends.discover_scene_frontends(scene)
         membership_signature = self.engine.frontends._frontend_membership_signature(frontends)
         self._last_frontend_membership_signature = membership_signature
         # Reading writes nothing into the user's trees. The one exception: sink names that
         # are missing or claimed twice are repaired once, before reading.
+        with utils.logged_errors("compiler.GraphCompiler.compile_scene_frontends#placement"):
+            from ....nodes.placement import place_new_nodes
+
+            for record in frontends:
+                place_new_nodes(record.tree, scene)
         with utils.logged_errors("compiler.GraphCompiler.compile_scene_frontends"):
             self.engine.sinks.repair_sink_names([record.tree for record in frontends], scene)
         merged_tree = ACEAbstractTree()
+        ignored_links: dict = {}
+        # Controllers in shaders: their Geometry Nodes copy, before the sinks are bound (it says
+        # which shader measurements it reads from proxies).
+        with utils.logged_errors("compiler.GraphCompiler.compile_scene_frontends#mirror"):
+            from ....nodes.shader import mirror
+
+            for key, items in mirror.sync(scene, self.engine).items():
+                ignored_links.setdefault(key, []).extend(items)
 
         for frontend in frontends:
             tree = frontend.tree
@@ -331,11 +339,19 @@ class GraphCompiler(SampleRates, RequiredNodes, GraphBuild):
                 )
 
             partial_tree = reader.build()
+            for key, items in reader.ignored_links.items():
+                ignored_links.setdefault(key, []).extend(items)
             self._refresh_consumer_intents_from_nodes(partial_tree)
             partial_tree.frontends[frontend_uid] = frontend.frontend_ref
             merged_tree.merge_from(partial_tree)
 
         self.compile(merged_tree, scene)
+        # The links ACE ignores are drawn as invalid: a flag, not content, so no edit is seen.
+        self.engine.ignored_links = ignored_links
+        with utils.logged_errors("compiler.GraphCompiler.compile_scene_frontends#ignored"):
+            from ....nodes.link_rules import mark_ignored_links
+
+            mark_ignored_links(ignored_links)
         # compile() clears the runtime refs, this signature included; without it
         # every auto-compile poll sees a membership change and rebuilds.
         self._last_frontend_membership_signature = membership_signature
@@ -356,6 +372,7 @@ class GraphCompiler(SampleRates, RequiredNodes, GraphBuild):
         self._compiled_tree_frontend_uid = self.engine.frontends._tree_frontend_uid(resolved_preferred_tree)
         self._compiled_tree_bl_idname = str(getattr(resolved_preferred_tree, "bl_idname", "") or "")
         self.engine.frontends._pending_scene_rebuild = False
+        self.engine.frontends._forced_recompile = False  # this compile answers the requests made before it
         self.engine.frontends._dirty_frontend_uids.clear()
         # After the name repair, so its writes don't count as edits.
         self.engine.frontends.record_compiled_content(frontends)

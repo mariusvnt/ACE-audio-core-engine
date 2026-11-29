@@ -29,8 +29,6 @@ class TestStreamModes(unittest.TestCase):
             ("loudness", "rms"): stream.RMSLoudnessTask,
             ("loudness", "lufs"): stream.LUFSTask,
             ("loudness", "peak"): stream.PeakTask,
-            ("stereo", "width"): stream.StereoWidthTask,
-            ("stereo", "balance"): stream.StereoBalanceTask,
         }
         for (node_type, mode), task_cls in cases.items():
             task = stream.create_stream_task("n", node_type, {"mode": mode}, 256)
@@ -39,13 +37,13 @@ class TestStreamModes(unittest.TestCase):
     def test_missing_or_unknown_mode_uses_the_default(self):
         self.assertIs(type(stream.create_stream_task("n", "loudness", {}, 256)), stream.RMSLoudnessTask)
         self.assertIs(type(stream.create_stream_task("n", "loudness", {"mode": "bogus"}, 256)), stream.RMSLoudnessTask)
-        self.assertIs(type(stream.create_stream_task("n", "stereo", {}, 256)), stream.StereoWidthTask)
+        self.assertIs(type(stream.create_stream_task("n", "stereo", {}, 256)), stream.StereoTask)
 
     def test_every_mode_node_is_declared_with_its_default(self):
-        for node_type in ("loudness", "stereo"):
-            modes = [m[0] for m in ace_vars.node_modes("stream", node_type)]
+        for node_type in ("loudness",):
+            modes = [m[0] for m in ace_vars.node_modes("audio", node_type)]
             self.assertTrue(modes, node_type)
-            self.assertIn(ace_vars.resolve_node_mode("stream", node_type, None), modes)
+            self.assertIn(ace_vars.resolve_node_mode("audio", node_type, None), modes)
 
     def test_loudness_scale_is_linear_in_db_between_floor_and_zero(self):
         to_unit = stream._loudness_db_to_unit
@@ -73,7 +71,7 @@ class TestStreamModes(unittest.TestCase):
             self.assertLess(value, 1.0, mode)
 
     def test_floor_is_fixed_and_not_a_node_input(self):
-        inputs = [name for _type, name in ace_vars.ACE_NODES["stream"]["nodes"]["loudness"]["inputs"]]
+        inputs = [name for _type, name in ace_vars.ACE_NODES["audio"]["nodes"]["loudness"]["inputs"]]
         self.assertNotIn("Floor (dB)", inputs)
         for mode in ("rms", "lufs", "peak"):
             plain = stream.create_stream_task("n", "loudness", {"mode": mode}, 2048)
@@ -86,6 +84,24 @@ class TestStreamModes(unittest.TestCase):
         for mode in ("rms", "lufs", "peak"):
             task = stream.create_stream_task("n", "loudness", {"mode": mode}, 1024)
             self.assertEqual(float(task.process({0: silent})), 0.0, mode)
+
+    def test_transient_reads_zero_below_the_loudness_floor(self):
+        """The onset measure is relative: a noise floor must not read like music."""
+        rng = np.random.default_rng(1)
+
+        def readings(amp, frames=80, n=1600):
+            task = stream.TransientTask("n", {}, n)
+            out = []
+            for _ in range(frames):
+                x = (amp * rng.standard_normal(n)).astype(np.float32)
+                out.append(float(task.process({0: chunk_mod.AudioChunk(x, None, 48000, lineage=("src",))})))
+            return out, task
+
+        quiet, task = readings(1e-5)  # -100 dB
+        self.assertEqual(max(quiet), 0.0)
+        loud = (0.5 * rng.standard_normal(1600)).astype(np.float32)
+        attack = float(task.process({0: chunk_mod.AudioChunk(loud, None, 48000, lineage=("src",))}))
+        self.assertEqual(attack, 1.0, "the first sound after silence is an attack")
 
 
 if __name__ == "__main__":

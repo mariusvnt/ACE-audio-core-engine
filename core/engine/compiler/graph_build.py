@@ -1,17 +1,18 @@
 """One source graph: tasks, links, outputs and preview taps."""
 
 from collections import OrderedDict
+from types import SimpleNamespace
 from typing import List, Optional
 from .... import utils
 from ...abstract_tree import ACEAbstractNode, audio_links
 from ...tasks.base import ACEAudioTask
-from ...tasks.delta import FrequencySplitterTask
+from ...tasks.factory import create_task
 from ...tasks.graph import ACEAudioGraph
 from ...tasks.preview import PreviewSinkTask
 from ...tasks.source import SourceTask
-from ...tasks.stream import create_stream_task
-from ...tasks.utility import RollingAvgTask, StreamAccumulatorTask
+from ....vars import SOURCE_KIND
 from .signals import graph_signature
+from ..common import rna_snapshot
 
 
 class GraphBuild:
@@ -172,9 +173,11 @@ class GraphBuild:
                 if (
                     isinstance(upstream_task, SourceTask)
                     and upstream_node is not None
-                    and str(getattr(upstream_node, "category", "")) == "source_mngmt"
-                    and str(getattr(upstream_node, "type", "")) == "src"
+                    and (str(getattr(upstream_node, "category", "")), str(getattr(upstream_node, "type", ""))) == SOURCE_KIND
                 ):
+                    tapped_uid = str(getattr(getattr(upstream_task, "source_context", None), "stable_id", "") or "")
+                    if tapped_uid and tapped_uid in ctx.sequencer_source_ids:
+                        continue  # its strip plays it in Blender: ACE would play it twice
                     auto_preview_passthrough_specs.append((str(upstream_node_id), int(upstream_sock_idx)))
                     continue
                 auto_task_id = f"__ace_auto_preview__{upstream_node_id}_{int(upstream_sock_idx)}"
@@ -248,29 +251,60 @@ class GraphBuild:
                 min_interval=5.0,
             )
 
+    def fresh_graph_copy(self, graph: ACEAudioGraph) -> ACEAudioGraph:
+        """A copy of *graph* with new tasks, wired the same way, for work off the live tasks.
+
+        The bake streams through a copy: its result is then what a fresh playback computes,
+        whatever state live playback left in the graph, and live playback carries on meanwhile.
+        Sources and settings are snapshots, so the copy can run on another thread. Preview taps
+        are left out.
+        """
+        settings_snapshot = rna_snapshot(getattr(next(iter(graph.tasks.values()), None), "engine_settings", None))
+        source_snapshot = rna_snapshot(getattr(graph, "source_context", None))
+        copy = ACEAudioGraph(source_snapshot, str(getattr(graph, "proxy_name", "") or ""))
+        for attr in ("source_uid", "block_size", "sample_rate", "scheduler_mode", "timeslice_mode", "signal_signature"):
+            setattr(copy, attr, getattr(graph, attr))
+        copy.output_attr_keys = list(graph.output_attr_keys)
+        node_of_task = {id(task): node_id for node_id, task in graph.tasks.items()}
+        abstract_tree = getattr(self.engine, "abstract_tree_ref", None)
+        snapshots: dict = {}
+        for node_id, old in graph.tasks.items():
+            if isinstance(old, PreviewSinkTask):
+                continue
+            node = abstract_tree.nodes.get(node_id) if abstract_tree is not None else None
+            if node is None:
+                continue
+            spec = SimpleNamespace(
+                id=node.id, category=node.category, type=node.type, parameters=dict(getattr(old, "parameters", {}) or {})
+            )
+            task = self._create_task_for_node(spec, int(getattr(old, "block_size", graph.block_size) or graph.block_size))
+            if task is None:
+                continue
+            for attr in ("engine_ref", "undo_generation", "resolve_block_size_fn", "scene_fps", "scene_frame_start"):
+                setattr(task, attr, getattr(old, attr, getattr(task, attr, None)))
+            task.engine_settings = settings_snapshot
+            if isinstance(task, SourceTask):
+                ctx = getattr(old, "source_context", None)
+                if ctx is not None and id(ctx) not in snapshots:
+                    snapshots[id(ctx)] = source_snapshot if ctx is graph.source_context else rna_snapshot(ctx)
+                task.source_context = snapshots.get(id(ctx)) if ctx is not None else None
+                task.prefetch_allowed = False
+            copy.tasks[node_id] = task
+        for node_id, old in graph.tasks.items():
+            task = copy.tasks.get(node_id)
+            if task is None:
+                continue
+            for input_idx, conn in old.inputs.items():
+                upstream = copy.tasks.get(node_of_task.get(id(conn.task), ""))
+                if upstream is not None:
+                    task.connect_input(input_idx=input_idx, target_task=upstream, target_output_idx=conn.socket_index)
+        self._rebuild_graph_output_slot_specs(copy)
+        self._index_source_tasks(copy)
+        self.engine.frame._rebuild_graph_execution_order(copy)
+        return copy
+
     def _create_task_for_node(self, node: ACEAbstractNode, block_size: int) -> Optional[ACEAudioTask]:
-        cat = node.category
-        typ = node.type
-
-        if cat == 'source_mngmt':
-            if typ == 'src':
-                return SourceTask(node.id, node.parameters, block_size)
-        elif cat == 'utilities':
-            if typ == 'preview_sink':
-                return PreviewSinkTask(node.id, node.parameters, block_size)
-            if typ == 'util_rolling_avg':
-                return RollingAvgTask(node.id, node.parameters, block_size)
-            if typ == 'stream_accumulator':
-                return StreamAccumulatorTask(node.id, node.parameters, block_size)
-        elif cat == 'delta':
-            if typ == 'frequency_splitter':
-                return FrequencySplitterTask(node.id, node.parameters, block_size)
-        elif cat == 'stream':
-            task = create_stream_task(node.id, typ, node.parameters, block_size)
-            if task is not None:
-                return task
-
-        return ACEAudioTask(node.id, node.parameters, block_size)
+        return create_task(node.id, node.category, node.type, node.parameters, block_size)
 
     def _rebuild_graph_output_slot_specs(self, graph: ACEAudioGraph):
         specs: list[tuple[str, str, int]] = []

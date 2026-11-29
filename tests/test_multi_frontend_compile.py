@@ -120,7 +120,7 @@ class _FakeAceGroup(fake_bpy.TruthyDict):
 class _FakeAceNode(fake_bpy.TruthyDict):
     """A node using an ACE group: what makes a tree an ACE frontend."""
 
-    def __init__(self, name: str, group_name: str = ".ACE_stream_loudness"):
+    def __init__(self, name: str, group_name: str = ".ACE_audio_loudness"):
         super().__init__()
         self.type = "GROUP"
         self.name = name
@@ -212,7 +212,7 @@ class TestMultiFrontendCompile(unittest.TestCase):
                 "node_a": self.abs_mod.ACEAbstractNode(
                     id="node_a",
                     name="A",
-                    category="stream",
+                    category="audio",
                     type="rms",
                 )
             },
@@ -257,7 +257,7 @@ class TestMultiFrontendCompile(unittest.TestCase):
                 "node_a": self.abs_mod.ACEAbstractNode(
                     id="node_a",
                     name="Dup",
-                    category="stream",
+                    category="audio",
                     type="rms",
                 )
             }
@@ -269,7 +269,7 @@ class TestMultiFrontendCompile(unittest.TestCase):
         node_a = self.abs_mod.ACEAbstractNode(
             id="node_a",
             name="RMS",
-            category="stream",
+            category="audio",
             type="rms",
             frontend_uid="frontend_a",
             frontend_kind="GEOMETRY_NODES",
@@ -277,7 +277,7 @@ class TestMultiFrontendCompile(unittest.TestCase):
         node_b = self.abs_mod.ACEAbstractNode(
             id="node_b",
             name="Shader RMS",
-            category="stream",
+            category="audio",
             type="rms",
             frontend_uid="frontend_b",
             frontend_kind="SHADER_NODES",
@@ -390,7 +390,7 @@ class TestMultiFrontendCompile(unittest.TestCase):
                 "preview_old": self.abs_mod.ACEAbstractNode(
                     id="preview_old",
                     name="Preview Old",
-                    category="utilities",
+                    category="output",
                     type="preview_sink",
                     frontend_uid="frontend_a",
                     parameters={"frontend_node_index": 2},
@@ -398,7 +398,7 @@ class TestMultiFrontendCompile(unittest.TestCase):
                 "preview_new": self.abs_mod.ACEAbstractNode(
                     id="preview_new",
                     name="Preview New",
-                    category="utilities",
+                    category="output",
                     type="preview_sink",
                     frontend_uid="frontend_b",
                     parameters={"frontend_node_index": 1},
@@ -456,7 +456,9 @@ class TestMultiFrontendCompile(unittest.TestCase):
         self.assertFalse(compiled)
         self.assertFalse(engine.frontends._pending_scene_rebuild)
 
-    def test_object_property_dirty_recompile_is_absorbed_by_membership_gate(self):
+    def test_a_requested_scene_recompile_compiles_with_membership_unchanged(self):
+        """A setting change or a Sequencer strip asks for the whole scene: that compiles (only an
+        unforced scene rebuild, as undo recovery leaves, is absorbed)."""
         engine = self._engine_shell()
         frontend_ref = self.abs_mod.ACEFrontendRef(
             uid="frontend_shader",
@@ -481,15 +483,18 @@ class TestMultiFrontendCompile(unittest.TestCase):
         engine.frontends._pending_tree = None
         engine.frontends._dirty_trees = set()
         engine.frontends.discover_scene_frontends = lambda _scene: [discovery]
-        engine.compiler.compile_scene_frontends = lambda *_args, **_kwargs: self.fail("compile_scene_frontends should be skipped")
+        calls = []
+        engine.compiler.compile_scene_frontends = lambda *_args, **_kwargs: calls.append(1)
 
         engine.frontends.request_recompile(None)
         engine.frontends._last_dirty_time = 0.0
         engine.frontends._first_dirty_time = 0.0
         compiled = engine.frontends._maybe_compile_dirty(_FakeScene())
 
-        self.assertFalse(compiled)
+        self.assertTrue(compiled)
+        self.assertEqual(calls, [1])
         self.assertFalse(engine.frontends._pending_scene_rebuild)
+        self.assertFalse(engine.frontends._maybe_compile_dirty(_FakeScene()))  # answered once
 
     def test_sink_bindings_follow_the_sink_names_of_the_tree(self):
         """GN values go to the proxy, shader values to one scene property, both under the node's own name."""
@@ -499,22 +504,17 @@ class TestMultiFrontendCompile(unittest.TestCase):
             "gn_attr": {"node_id": "node_gn", "socket_idx": 0, "type": "FLOAT", "attr_id": "ACE_rms_aaaaaa"},
             "shader_attr": {"node_id": "node_shader", "socket_idx": 0, "type": "FLOAT", "attr_id": "ACE_rms_bbbbbb"},
             "unnamed": {"node_id": "node_gn", "socket_idx": 1, "type": "FLOAT", "attr_id": ""},
-            "value_attr": {"node_id": "node_acc", "socket_idx": 0, "type": "FLOAT", "attr_id": "ACE_acc_cccccc"},
         }
-        graph = types.SimpleNamespace(output_attr_keys=["gn_attr", "shader_attr", "unnamed", "value_attr"])
+        graph = types.SimpleNamespace(output_attr_keys=["gn_attr", "shader_attr", "unnamed"])
         tree = self.abs_mod.ACEAbstractTree(
             nodes={
                 "node_gn": self.abs_mod.ACEAbstractNode(
-                    id="node_gn", name="GN RMS", category="stream", type="loudness",
+                    id="node_gn", name="GN RMS", category="audio", type="loudness",
                     frontend_uid="frontend_gn", frontend_kind="GEOMETRY_NODES",
                 ),
                 "node_shader": self.abs_mod.ACEAbstractNode(
-                    id="node_shader", name="Shader RMS", category="stream", type="loudness",
+                    id="node_shader", name="Shader RMS", category="audio", type="loudness",
                     frontend_uid="frontend_shader", frontend_kind="SHADER_NODES",
-                ),
-                "node_acc": self.abs_mod.ACEAbstractNode(
-                    id="node_acc", name="Accumulator", category="utilities", type="stream_accumulator",
-                    frontend_uid="frontend_gn", frontend_kind="GEOMETRY_NODES",
                 ),
             },
         )
@@ -530,10 +530,6 @@ class TestMultiFrontendCompile(unittest.TestCase):
         self.assertEqual((shader.sink_kind, shader.target_object_name, shader.target_data_name),
                          ("SCENE_PROPERTY", "Scene", "ACE_rms_bbbbbb"))
         self.assertEqual(bindings["unnamed"], [])
-        # Fed a value, not audio: no source proxy, the one ACE_Values mesh.
-        (value,) = bindings["value_attr"]
-        self.assertEqual((value.sink_kind, value.target_object_name, value.target_data_name),
-                         ("PROXY_ATTRIBUTE", "ACE_Values", "ACE_acc_cccccc"))
 
     def test_depsgraph_handler_marks_updated_trees_and_never_object_updates(self):
         engine = _EngineStub(

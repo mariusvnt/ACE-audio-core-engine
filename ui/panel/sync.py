@@ -13,14 +13,15 @@ from ...core.engine.engine import ACEAudioEngine
 from ...nodes.geometry.reader import ACEDummyTreeReader
 from ...nodes.shader.reader import ACEShaderTreeReader
 from ... import utils
-from ...vars import ACE_NODES
+from ...vars import ROLE_SPLITTER, SOURCE_KIND, node_def, node_is_native, node_role
 from . import operator_tree
 from . import usage
 from ...nodes.split_freqs import split_freq_states
 from ...nodes.dynamic_audio_operators import is_automatic_count_label
 from .helpers import _find_active_node_tree, _find_tree_node_by_ace_id, _tree_pointer, _ui_is_blocked
 from .instances import compile_marker, compiled_tree_view
-from ...nodes.identity import node_id as ace_node_id
+from ...nodes.identity import node_id as ace_node_id, node_kind
+from ...nodes import source_menu
 from ...nodes.source_nodes import node_source_id
 
 
@@ -35,9 +36,6 @@ _UI_SYNC_TIMER_INTERVAL_IDLE = 0.5
 
 
 _UI_METADATA_PROBE_INTERVAL = 5.0
-
-
-_UI_LATENCY_UPDATE_INTERVAL_S = 1.0
 
 
 _ui_sync_last_ts = 0.0
@@ -56,12 +54,7 @@ _ui_timer_last_sync_ts = 0.0
 _ui_source_probe_last: dict[str, float] = {}
 
 
-_ui_latency_cache = {
-    "scene_key": 0,
-    "source_uid": "",
-    "ts": 0.0,
-    "metrics": None,
-}
+_last_latency_shown: tuple = ()
 
 
 _ui_tree_cache: dict = {
@@ -82,10 +75,14 @@ def _resolve_ui_list_selected_node(context):
     _, active_source = _get_active_source(context)
     if not active_source:
         return None, None
+    tree = _find_active_node_tree(context, editor_context_only=True)
+    if _unlisted_active[1] and tree is not None and _unlisted_active[0] == _tree_pointer(tree):
+        node, parsed = _find_tree_node_by_ace_id(tree, _unlisted_active[1])
+        if node and parsed:
+            return node, parsed
     node_id = str(getattr(active_source, "active_ui_node_id", "") or "")
     if not node_id:
         return None, None
-    tree = _find_active_node_tree(context, editor_context_only=True)
     node, parsed = _find_tree_node_by_ace_id(tree, node_id)
     if node and parsed:
         return node, parsed
@@ -340,17 +337,17 @@ def _operator_rows(tree, abstract, node_lookup_ids: dict[str, str], source_uid: 
         bl_node = bl_by_id.get(node_id)
         label = str((bl_node.label or bl_node.name) if bl_node is not None else (node.name or node_id))
         outputs = list(getattr(node, "outputs", []) or [])
-        band_names = tuple(str(o.name) for o in outputs) if node.category == "delta" and len(outputs) > 1 else ()
+        band_names = tuple(str(o.name) for o in outputs) if node_role(node.category, node.type) == ROLE_SPLITTER and len(outputs) > 1 else ()
         order = utils.as_int(node.parameters.get("frontend_node_index"), 0)
         prefix = ""
         if band_names:
             # "Split Low", "Split Side", "Split 2"...; a name the user gave replaces "Split".
             custom = str(getattr(bl_node, "label", "") or "")
-            type_label = ACE_NODES["delta"]["nodes"].get(node.type, {}).get("label", "")
+            type_label = node_def(node.category, node.type).get("label", "")
             automatic = custom == type_label or is_automatic_count_label(custom, ("Splitter", "Frequency Splitter"), "Bands")
             prefix = "Split" if automatic else custom
         graph_nodes.append(operator_tree.GraphNode(node_id, label, order, band_names, prefix))
-        if node.category == "source_mngmt" and node.type == "src":
+        if (node.category, node.type) == SOURCE_KIND:
             if source_uid and str(getattr(node, "source_binding_id", "") or "") == source_uid:
                 bound_roots.append((order, node_id))
     links = [
@@ -358,8 +355,53 @@ def _operator_rows(tree, abstract, node_lookup_ids: dict[str, str], source_uid: 
         for l in abstract.links
         if l.target_node_id not in viewers
     ]
+    controllers, controller_links = _controller_rows(tree)
+    graph_nodes.extend(controllers)
+    links.extend(controller_links)
     roots = [node_id for _order, node_id in sorted(bound_roots)]  # none: an empty list
     return operator_tree.build_rows(graph_nodes, links, roots)
+
+
+def _ace_feeds(node, limit: int = 256) -> list:
+    """(ACE node, its output index) of each ACE node *node* reads, through any nodes that aren't ACE's."""
+    found, seen, pending = [], {node.as_pointer()}, [node]
+    while pending and len(seen) < limit:
+        current = pending.pop()
+        for sock in current.inputs:
+            for link in sock.links:
+                if getattr(link, "is_muted", False):
+                    continue
+                src = link.from_node
+                if node_kind(src)[0]:
+                    index = next((i for i, out in enumerate(src.outputs) if out == link.from_socket), 0)
+                    if (src, index) not in found:
+                        found.append((src, index))
+                elif src.as_pointer() not in seen:
+                    seen.add(src.as_pointer())
+                    pending.append(src)
+    return found
+
+
+def _controller_rows(tree) -> tuple[list, list]:
+    """The controllers of *tree* and the links from the ACE nodes they read.
+
+    A controller computes in Blender, so the engine's model doesn't hold it: it is listed from
+    the tree itself, under the measurement (or source) it reads, through Math nodes or others.
+    """
+    nodes, links = [], []
+    for order, bl_node in enumerate(getattr(tree, "nodes", []) or []):
+        category, node_type = node_kind(bl_node)
+        if not category or not node_is_native(category, node_type):
+            continue
+        node_id = ace_node_id(bl_node, tree)
+        if not node_id:
+            continue
+        nodes.append(operator_tree.GraphNode(node_id, str(bl_node.label or bl_node.name), 100000 + order))
+        for src, index in _ace_feeds(bl_node):
+            src_id = ace_node_id(src, tree)
+            if src_id:
+                links.append(operator_tree.GraphLink(src_id, int(index), node_id))
+    return nodes, links
 
 
 def _row_name(row: operator_tree.Row) -> str:
@@ -415,6 +457,10 @@ _setting_active_row = False
 # (tree pointer, ace_id) of the Node Editor's active node at the last check.
 _last_editor_active: tuple[int, str] = (0, "")
 
+# (tree pointer, ace_id) of an ACE node selected in the Node Editor that has no row in the list
+# (it reads no source: an unconnected controller, say). The panel shows it until a row is selected.
+_unlisted_active: tuple[int, str] = (0, "")
+
 
 def current_rows() -> list[operator_tree.Row]:
     return list(_ui_tree_cache.get("rows", []) or [])
@@ -460,8 +506,9 @@ def reveal_operator(active_source, node_id: str) -> int:
 
 def note_editor_active(tree, node_id: str) -> None:
     """Record a selection the add-on made in the Node Editor, so it is not read back as a new one."""
-    global _last_editor_active
+    global _last_editor_active, _unlisted_active
     _last_editor_active = (_tree_pointer(tree), str(node_id or ""))
+    _unlisted_active = (0, "")
 
 
 def _sync_editor_active(tree, active_source) -> None:
@@ -469,7 +516,7 @@ def _sync_editor_active(tree, active_source) -> None:
 
     A node of another source's graph makes that source the active one first.
     """
-    global _last_editor_active
+    global _last_editor_active, _unlisted_active
     nodes = getattr(tree, "nodes", None)
     active = getattr(nodes, "active", None) if nodes is not None else None
     node_id = ace_node_id(active, tree) if active is not None else ""
@@ -479,6 +526,7 @@ def _sync_editor_active(tree, active_source) -> None:
     # Only a change within a tree already on screen is a click: showing a tree switches nothing.
     clicked = key[0] == _last_editor_active[0]
     _last_editor_active = key
+    _unlisted_active = (0, "")
     if not node_id:
         return
     # The click may land before the periodic sync has read a tree or node that just appeared.
@@ -489,6 +537,7 @@ def _sync_editor_active(tree, active_source) -> None:
     elif node_id == active_source.active_ui_node_id:
         return
     if operator_tree.row_of_node(current_rows(), node_id) < 0:
+        _unlisted_active = key  # no row to select: the panel shows the node itself
         return
     active_source.active_ui_node_id = node_id
     reveal_operator(active_source, node_id)
@@ -713,139 +762,30 @@ def _ui_has_pending_engine_changes(scene, tree) -> bool:
 
 
 def _engine_latency_metrics(context) -> dict[str, float | bool]:
-    """Collect and cache per-stage latency metrics for the active source."""
-    global _ui_latency_cache
-    scene = getattr(context, "scene", None)
-    engine = ACEAudioEngine.get_instance(scene)
-    scene_key = int(ACEAudioEngine._scene_key(scene))
-    now = time.monotonic()
-    _, active_source = utils._get_active_source(context)
-    source_uid = str(getattr(active_source, "stable_id", "") or getattr(active_source, "name", "") or "")
-    cached_metrics = _ui_latency_cache.get("metrics")
-    cached_scene_key = int(_ui_latency_cache.get("scene_key", 0) or 0)
-    cached_source_uid = str(_ui_latency_cache.get("source_uid", "") or "")
-    cached_ts = float(_ui_latency_cache.get("ts", 0.0) or 0.0)
-    if (
-        isinstance(cached_metrics, dict)
-        and cached_scene_key == scene_key
-        and cached_source_uid == source_uid
-        and (now - cached_ts) < _UI_LATENCY_UPDATE_INTERVAL_S
-    ):
-        return dict(cached_metrics)
+    """ACE's main-thread time per frame over the recent playback, and where it goes (ms).
+
+    The three parts add up to the total: source reads, attribute writes ("blender") and
+    the rest of the frame ("engine").
+    """
     metrics: dict[str, float | bool] = {
-        "source_ms": 0.0,
-        "dsp_ms": 0.0,
-        "preview_ms": 0.0,
-        "preview_branch_ms": 0.0,
-        "preview_output_buffer_ms": 0.0,
-        "preview_device_ms": 0.0,
-        "preview_prefetch_ms": 0.0,
-        "preview_active": False,
-        "proxy_write_ms": 0.0,
-        "file_buffer_ms": 0.0,
-        "geometry_ms": 0.0,
-        "geometry_effective_ms": 0.0,
-        "render_ms": 0.0,
-        "live_target_ms": 0.0,
         "input_total_ms": 0.0,
         "engine_total_ms": 0.0,
-        "preview_total_ms": 0.0,
         "blender_total_ms": 0.0,
         "total_latency_ms": 0.0,
         "has_data": False,
     }
-    if active_source is not None and getattr(active_source, "source_type", "") == 'LIVE':
-        metrics["live_target_ms"] = float(int(getattr(active_source, "live_latency_ms", 0) or 0))
+    engine = ACEAudioEngine.get_instance(getattr(context, "scene", None))
     # Latency describes playback: with the timeline stopped (and no render) there is none.
     if engine is None or not (engine._is_animation_playing() or engine._is_rendering_job()):
-        _ui_latency_cache = {
-            "scene_key": scene_key,
-            "source_uid": source_uid,
-            "ts": now,
-            "metrics": dict(metrics),
-        }
         return metrics
-
-    perf = engine.get_perf_current()
-    diag = engine.get_runtime_diagnostics_current()
-    metrics["source_ms"] = float(perf.get("source_read", 0.0) or 0.0)
-    metrics["dsp_ms"] = float(perf.get("dsp", 0.0) or 0.0)
-    metrics["preview_ms"] = float(perf.get("preview", 0.0) or 0.0)
-    metrics["preview_branch_ms"] = float(diag.get("preview_branch_latency_ms", 0.0) or 0.0)
-    metrics["preview_output_buffer_ms"] = float(diag.get("preview_output_buffer_ms", 0.0) or 0.0)
-    metrics["preview_device_ms"] = float(diag.get("preview_callback_ms", 0.0) or 0.0)
-    metrics["proxy_write_ms"] = float(perf.get("proxy_write", 0.0) or 0.0)
-    metrics["file_buffer_ms"] = float(diag.get("source_prefetch_ms", 0.0) or 0.0)
-    metrics["preview_active"] = bool(
-        float(metrics["preview_ms"]) > 0.0
-        or float(metrics["preview_branch_ms"]) > 0.0
-        or float(metrics["preview_output_buffer_ms"]) > 0.0
-        or float(metrics["preview_device_ms"]) > 0.0
-    )
-    metrics["preview_prefetch_ms"] = (
-        float(metrics["file_buffer_ms"])
-        if (bool(metrics["preview_active"]) and float(metrics["preview_output_buffer_ms"]) > 0.0)
-        else 0.0
-    )
-    metrics["geometry_ms"] = float(diag.get("blender_geometry_eval_ms", 0.0) or 0.0)
-    metrics["geometry_effective_ms"] = (
-        float(metrics["geometry_ms"])
-        if float(metrics["geometry_ms"]) > 0.0
-        else float(metrics["proxy_write_ms"])
-    )
-    metrics["render_ms"] = float(diag.get("blender_render_ms", 0.0) or 0.0)
-    measured_total_ms = (
-        float(metrics["source_ms"])
-        + float(metrics["dsp_ms"])
-        + float(metrics["preview_ms"])
-        + float(metrics["preview_branch_ms"])
-        + float(metrics["preview_output_buffer_ms"])
-        + float(metrics["preview_device_ms"])
-        + float(metrics["file_buffer_ms"])
-        + float(metrics["proxy_write_ms"])
-        + float(metrics["geometry_ms"])
-        + float(metrics["render_ms"])
-    )
-    metrics["has_data"] = bool(measured_total_ms > 0.0)
-    if not bool(metrics["has_data"]):
+    times = engine.diagnostics.get_frame_time_average()
+    if times is None:
         return metrics
-
-    metrics["input_total_ms"] = (
-        float(metrics["live_target_ms"])
-        + float(metrics["source_ms"])
-        + float(metrics["file_buffer_ms"])
-        - float(metrics["preview_prefetch_ms"])
-    )
-    metrics["engine_total_ms"] = (
-        float(metrics["dsp_ms"])
-    )
-    metrics["preview_total_ms"] = (
-        float(metrics["preview_branch_ms"])
-        + float(metrics["preview_ms"])
-        + float(metrics["preview_output_buffer_ms"])
-        + float(metrics["preview_prefetch_ms"])
-    )
-    metrics["blender_total_ms"] = (
-        float(metrics["proxy_write_ms"])
-        + float(metrics["geometry_ms"])
-        + float(metrics["render_ms"])
-    )
-    if float(metrics["geometry_ms"]) <= 0.0:
-        metrics["blender_total_ms"] = (
-            float(metrics["geometry_effective_ms"])
-            + float(metrics["render_ms"])
-        )
-    metrics["total_latency_ms"] = (
-        float(metrics["input_total_ms"])
-        + float(metrics["engine_total_ms"])
-        + float(metrics["blender_total_ms"])
-    )
-    _ui_latency_cache = {
-        "scene_key": scene_key,
-        "source_uid": source_uid,
-        "ts": now,
-        "metrics": dict(metrics),
-    }
+    metrics["input_total_ms"] = times["source_ms"]
+    metrics["blender_total_ms"] = times["write_ms"]
+    metrics["engine_total_ms"] = max(times["total_ms"] - times["source_ms"] - times["write_ms"], 0.0)
+    metrics["total_latency_ms"] = times["total_ms"]
+    metrics["has_data"] = True
     return metrics
 
 
@@ -875,6 +815,15 @@ _UI_CLICK_INTERVAL = 0.1
 _LATENCY_KEYS = ("total_latency_ms", "input_total_ms", "engine_total_ms", "blender_total_ms")
 
 
+def _latency_readout_changed(context) -> bool:
+    """True when a shown latency (to 0.1 ms) differs from the last call's."""
+    global _last_latency_shown
+    metrics = _engine_latency_metrics(context)
+    shown = tuple(round(float(metrics[key]) * 10.0) for key in _LATENCY_KEYS)
+    changed, _last_latency_shown = shown != _last_latency_shown, shown
+    return changed
+
+
 def _redraw_sidebars(context) -> None:
     for window in getattr(context.window_manager, "windows", []) or []:
         for area in window.screen.areas:
@@ -891,7 +840,7 @@ def _ui_click_timer():
     with utils.logged_errors("sync._ui_click_timer"):
         context = bpy.context
         scene = getattr(context, "scene", None)
-        if scene is None or _ui_is_blocked(context):
+        if scene is None or utils.interface_locked() or _ui_is_blocked(context):
             return _UI_SYNC_TIMER_INTERVAL_IDLE
         tree = _find_active_node_tree(context, editor_context_only=True)
         _, active_source = utils._get_active_source(context)
@@ -911,7 +860,8 @@ def _ui_sync_timer():
         scene = getattr(context, "scene", None) if context else None
         if not scene:
             return _UI_SYNC_TIMER_INTERVAL_IDLE
-        if _ui_is_blocked(context):
+        if utils.interface_locked() or _ui_is_blocked(context):
+            # A render or a bake owns the data while it locks the interface.
             return _UI_SYNC_TIMER_INTERVAL_IDLE
 
         tree = _find_active_node_tree(context, editor_context_only=True)
@@ -937,13 +887,15 @@ def _ui_sync_timer():
         t0 = time.perf_counter()
         _sync_ui_dummy_tree(context, force=key_changed)
         with utils.logged_errors("sync._ui_sync_timer#usage"):
-            latencies = _engine_latency_metrics(context)
-            if usage.sample(extra={key: float(latencies[key]) for key in _LATENCY_KEYS}):
+            latency_changed = _latency_readout_changed(context)
+            if usage.sample() or latency_changed:
                 _redraw_sidebars(context)
         with utils.logged_errors("sync._ui_sync_timer#driven"):
             _redraw_on_driven_split_change(context)
         with utils.logged_errors("sync._ui_sync_timer#sources"):
             _sync_source_rows(scene)
+        with utils.logged_errors("sync._ui_sync_timer#source_menus"):
+            source_menu.follow_sources(scene)  # a renamed source renames its item
         engine = ACEAudioEngine.get_instance(scene)
         if engine is not None:
             with utils.logged_errors("sync._ui_sync_timer#3"):
@@ -957,35 +909,26 @@ def _ui_sync_timer():
 @persistent
 def _ui_load_post(_dummy):
     """Blender load_post handler: reset all UI state caches after a file load."""
-    global _ui_sync_last_ts, _ui_sync_last_key, _ui_timer_last_quick_key, _ui_timer_last_sync_ts, _ui_source_probe_last, _ui_latency_cache, _ui_tree_cache, _last_editor_active
+    global _ui_sync_last_ts, _ui_sync_last_key, _ui_timer_last_quick_key, _ui_timer_last_sync_ts, _ui_source_probe_last, _ui_tree_cache, _last_editor_active, _unlisted_active
     _ui_sync_last_ts = 0.0
     _ui_sync_last_key = ""
     _ui_timer_last_quick_key = ""
     _ui_timer_last_sync_ts = 0.0
     _ui_source_probe_last = {}
-    _ui_latency_cache = {
-        "scene_key": 0,
-        "source_uid": "",
-        "ts": 0.0,
-        "metrics": None,
-    }
     _ui_tree_cache = _empty_tree_cache()
+    source_menu.forget_followed()
     _collapsed_by_tree.clear()
     _expanded_sources.clear()
     _last_editor_active = (0, "")
+    _unlisted_active = (0, "")
 
 
 def reset_state():
-    global _ui_timer_last_quick_key, _ui_timer_last_sync_ts, _ui_source_probe_last, _ui_latency_cache, _ui_tree_cache, _last_editor_active
+    global _ui_timer_last_quick_key, _ui_timer_last_sync_ts, _ui_source_probe_last, _ui_tree_cache, _last_editor_active, _unlisted_active
     _ui_timer_last_quick_key = ""
     _ui_timer_last_sync_ts = 0.0
     _ui_source_probe_last = {}
-    _ui_latency_cache = {
-        "scene_key": 0,
-        "source_uid": "",
-        "ts": 0.0,
-        "metrics": None,
-    }
     _ui_tree_cache = _empty_tree_cache()
     _collapsed_by_tree.clear()
     _last_editor_active = (0, "")
+    _unlisted_active = (0, "")

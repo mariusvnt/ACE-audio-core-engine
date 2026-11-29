@@ -41,7 +41,7 @@ class ScenePropertySinks:
 
     def ensure_scene_property_sinks(self, scene_name: str, bindings) -> bool:
         """Create the scene properties *bindings* write, so the Attribute nodes find them."""
-        utils.assert_main_thread("ensure_scene_property_sinks")
+        utils.assert_main_thread("ensure_scene_property_sinks", job_thread_ok=True)
         scene = self._scene_named(scene_name)
         if scene is None:
             return False
@@ -57,7 +57,7 @@ class ScenePropertySinks:
 
     def update_scene_property_sinks(self, scene_name: str, prop_values: Dict[str, Any], prop_types: Dict[str, str]) -> bool:
         """Write changed values; tag the scene once if any changed."""
-        utils.assert_main_thread("update_scene_property_sinks")
+        utils.assert_main_thread("update_scene_property_sinks", job_thread_ok=True)
         scene = self._scene_named(scene_name)
         if scene is None or not prop_values:
             return False

@@ -1,231 +1,150 @@
-"""Offline bake of a file source's outputs into an in-memory cache."""
+"""Bake jobs: a file source's outputs over the frame range, into Blender data (core/bake_store.py)."""
 
-import bpy
-import hashlib
-import json
-import numpy as np
 import os
 import queue
-import tempfile
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
+
+import bpy
+import numpy as np
+
 from ... import utils
-from ..tasks.graph import ACEAudioGraph
+from ..bake_store import BakeStore, apply_layout, file_identity
 from ..id_management import ACEIdManager
+from ..tasks.graph import ACEAudioGraph
+from .common import close_task
 
 
 class BakeManager:
-    """Offline bake of a file source's outputs into an in-memory cache."""
+    """Runs bakes on fresh copies of the source graphs and keeps the stores laid out."""
 
     def __init__(self, engine):
         self.engine = engine
-        self._bake_cache: Dict[str, Dict[str, Any]] = {}
+        self.store = BakeStore()
         self._bake_jobs: Dict[str, Dict[str, Any]] = {}
         self._bake_result_queue: "queue.Queue[tuple]" = queue.Queue()
 
-    @staticmethod
-    def _safe_file_mtime(filepath: str) -> Optional[float]:
-        if not filepath:
+    # -- reading ------------------------------------------------------------
+
+    def view(self, graph: ACEAudioGraph):
+        """The store of *graph*'s source when its outputs are laid out as baked, else None."""
+        if not getattr(graph, "baked_attr_keys", None):
             return None
-        try:
-            return os.path.getmtime(filepath)
-        except OSError:
-            return None
+        return self.store.read(str(getattr(graph, "source_uid", "") or ""))
 
-    @staticmethod
-    def _cleanup_bake_entry(entry: Dict[str, Any] | None):
-        if not isinstance(entry, dict):
-            return
-        npz_obj = entry.pop("_npz_cache", None)
-        if npz_obj is not None:
-            with utils.logged_errors("bake.BakeManager._cleanup_bake_entry"):
-                close_fn = getattr(npz_obj, "close", None)
-                if callable(close_fn):
-                    close_fn()
-        npz_path = str(entry.get("npz_path", "") or "")
-        if npz_path:
-            with utils.logged_errors("bake.BakeManager._cleanup_bake_entry#2"):
-                if os.path.isfile(npz_path):
-                    os.remove(npz_path)
-
-    def _prune_bake_cache(self, sources, signatures):
-        """Drop the bakes of sources gone, and of sources whose graph computes something else now.
-
-        *signatures* maps a source uid to its graph's signal signature: an edit that leaves a
-        source's signals as they were (a sink renamed, another source's branch) keeps its bake.
-        """
-        valid_ids: set[str] = set()
-        existing_ids = [getattr(s, "stable_id", "") for s in sources if getattr(s, "stable_id", "")]
-        for src in sources or []:
-            sid = getattr(src, "stable_id", "") or ACEIdManager.ensure_source_uid(src, existing_ids=existing_ids)
-            if sid:
-                valid_ids.add(sid)
-                if sid not in existing_ids:
-                    existing_ids.append(sid)
-
-        for sid in list(self._bake_cache.keys()):
-            entry = self._bake_cache.get(sid, {})
-            if sid not in valid_ids or entry.get("signal_signature") != signatures.get(sid):
-                self._cleanup_bake_entry(entry if isinstance(entry, dict) else None)
-                self._bake_cache.pop(sid, None)
+    def covers(self, graph: ACEAudioGraph, frame_start: int, frame_end: int) -> bool:
+        """True when every output of *graph* is baked over [frame_start, frame_end]."""
+        view = self.view(graph)
+        return (
+            view is not None
+            and set(graph.output_attr_keys) <= set(getattr(graph, "baked_attr_keys", ()) or ())
+            and view.covers(frame_start, frame_end)
+        )
 
     def _get_baked_frame_results(self, graph: ACEAudioGraph, frame_index: int) -> Optional[Dict[str, Any]]:
-        source_uid = getattr(graph, "source_uid", "") or getattr(getattr(graph, "source_context", None), "stable_id", "")
-        if not source_uid:
+        """The baked outputs' values at a frame (they are in Blender data already), or None."""
+        view = self.view(graph)
+        if view is None:
             return None
-        entry = self._bake_cache.get(source_uid)
-        if not entry:
-            return None
-        if entry.get("signal_signature") != str(getattr(graph, "signal_signature", "") or ""):
-            return None
-        if int(entry.get("block_size", -1)) != int(getattr(graph, "block_size", 0)):
-            return None
+        return view.values_at(frame_index, graph.baked_attr_keys)
 
-        source_ctx = getattr(graph, "source_context", None)
-        if not source_ctx or getattr(source_ctx, "source_type", "") != "FILE":
-            return None
-        filepath = getattr(source_ctx, "filepath", "") or ""
-        if not filepath or filepath != entry.get("filepath", ""):
-            return None
-        if self._safe_file_mtime(filepath) != entry.get("mtime"):
-            return None
+    # -- compile hooks ------------------------------------------------------
 
-        frame_start = int(entry.get("frame_start", 0))
-        frame_end = int(entry.get("frame_end", -1))
-        if frame_index < frame_start or frame_index > frame_end:
-            return None
-
-        frame_offset = frame_index - frame_start
-        values = entry.get("values", {})
-        npz_cache = entry.get("_npz_cache", None)
-        npz_path = str(entry.get("npz_path", "") or "")
-        npz_keys = entry.get("npz_keys", {}) if isinstance(entry.get("npz_keys", {}), dict) else {}
-        if npz_cache is None and npz_path:
-            if not os.path.isfile(npz_path):
-                return None
-            try:
-                npz_cache = np.load(npz_path, allow_pickle=False)
-                entry["_npz_cache"] = npz_cache
-            except Exception as exc:
-                utils.note_swallowed("bake.BakeManager._get_baked_frame_results", exc)
-                return None
-        results: Dict[str, Any] = {}
-        for attr_key in graph.output_attr_keys:
-            series = values.get(attr_key) if isinstance(values, dict) else None
-            if series is None and npz_cache is not None:
-                npz_key = npz_keys.get(attr_key)
-                if isinstance(npz_key, str) and npz_key in npz_cache:
-                    series = npz_cache[npz_key]
-            if isinstance(series, np.ndarray):
-                if frame_offset >= int(series.shape[0]):
-                    continue
-                sample = series[frame_offset]
-                if series.ndim <= 1:
-                    results[attr_key] = float(sample)
-                else:
-                    arr = np.asarray(sample, dtype=np.float32).ravel()
-                    results[attr_key] = tuple(float(x) for x in arr.tolist())
+    def after_compile(self, sources, scene=None) -> None:
+        """Drop the stores of files that changed, then lay every store out (main thread)."""
+        for source in sources or []:
+            uid = str(getattr(source, "stable_id", "") or "")
+            if not uid or getattr(source, "source_type", "") != "FILE":
                 continue
-            if not isinstance(series, list) or frame_offset >= len(series):
-                continue
-            results[attr_key] = series[frame_offset]
-        return results if results else None
+            view = self.store.read(uid)
+            if view is not None and self.store.is_stale(view, str(getattr(source, "filepath", "") or "")):
+                utils.log(f"Bake of '{getattr(source, 'name', uid)}' dropped: its file changed.", "WARNING")
+                self.store.clear(uid)
+                with utils.logged_errors("bake.BakeManager.after_compile"):
+                    source["ace_bake_status"] = "stale"
+                    source["ace_bake_error"] = "The file changed since the bake."
+        self.layout()
+
+    def layout(self) -> None:
+        with utils.logged_errors("bake.BakeManager.layout"):
+            apply_layout(self.engine, self.store)
+
+    def clear_source(self, src_uid: str) -> None:
+        self.store.clear(src_uid)
+        self.layout()
 
     def _clear_bake_cache(self):
-        for source_id in list(self._bake_cache.keys()):
-            entry = self._bake_cache.get(source_id)
-            self._cleanup_bake_entry(entry if isinstance(entry, dict) else None)
-            self._bake_cache.pop(source_id, None)
+        """A file load or an engine reset: what was read goes, the stores stay (they are Blender data)."""
+        self.store.clear_runtime()
 
-    def _finalise_bake_arrays(self, src_uid: str, baked_values: Dict[str, List[Any]]) -> None:
-        """Finalize completed bake payloads and commit to _bake_cache on main thread."""
-        job = self._bake_jobs.get(str(src_uid))
+    # -- jobs ----------------------------------------------------------------
+
+    @staticmethod
+    def _find_source(scene_name: str, src_uid: str):
+        """The source with *src_uid* in the scene, looked up again: a job holds no Blender references."""
+        scene = bpy.data.scenes.get(scene_name) if scene_name else None
+        if scene is None:
+            scene = getattr(getattr(bpy, "context", None), "scene", None)
+        ace = getattr(scene, "audiocore", None)
+        for src in getattr(ace, "audio_sources", []) or []:
+            if str(getattr(src, "stable_id", "") or "") == str(src_uid):
+                return src
+        return None
+
+    def _set_source_status(self, job: Dict[str, Any], **values) -> None:
+        source = self._find_source(str(job.get("scene_name", "") or ""), str(job.get("source_uid", "") or ""))
+        if source is None:
+            return
+        with utils.logged_errors("bake.BakeManager._set_source_status"):
+            for key, value in values.items():
+                source[f"ace_bake_{key}"] = value
+
+    def cancel_jobs(self) -> None:
+        """Stop every running bake and drop its results (file load, add-on shutdown)."""
+        for job in self._bake_jobs.values():
+            cancel = job.get("cancel")
+            if cancel is not None:
+                cancel.set()
+            for task in (job.get("tasks") or {}).values():
+                close_task(task)
+        self._bake_jobs.clear()
+        try:
+            while True:
+                self._bake_result_queue.get_nowait()
+        except queue.Empty:
+            pass
+
+    def _finalise(self, src_uid: str, payload: Dict[str, Any]) -> None:
+        """Store a finished bake and lay it out (main thread)."""
+        job = self._bake_jobs.pop(str(src_uid), None)
         if not isinstance(job, dict):
             return
-        source = job.get("source")
-        graph = job.get("graph")
-        scene = job.get("scene")
-        target_tree = job.get("target_tree")
-        filepath = str(job.get("filepath", "") or "")
+        for task in (job.get("tasks") or {}).values():
+            close_task(task)
         frame_start = int(job.get("frame_start", 0) or 0)
         frame_end = int(job.get("frame_end", frame_start) or frame_start)
-
-        baked_arrays: Dict[str, np.ndarray] = {}
-        for attr_key, series in dict(baked_values or {}).items():
-            if not series:
-                baked_arrays[attr_key] = np.zeros(0, dtype=np.float32)
-                continue
-            first = series[0]
-            if isinstance(first, (tuple, list, np.ndarray)):
-                arr = np.asarray(series, dtype=np.float32)
-            else:
-                arr = np.asarray(series, dtype=np.float32).reshape(-1)
-            baked_arrays[attr_key] = arr.astype(np.float32, copy=False)
-
-        total_bytes = int(sum(int(arr.nbytes) for arr in baked_arrays.values()))
-        npz_path = ""
-        npz_keys: Dict[str, str] = {}
-        values_store: Dict[str, Any] = dict(baked_arrays)
-        # Spill very large bake payloads to compressed disk cache to cap memory usage.
-        if total_bytes >= (16 * 1024 * 1024) and baked_arrays:
-            try:
-                cache_dir = os.path.join(tempfile.gettempdir(), "ace_bake_cache")
-                os.makedirs(cache_dir, exist_ok=True)
-                sig_seed = json.dumps(
-                    {
-                        "source_uid": str(src_uid or ""),
-                        "frame_start": int(frame_start),
-                        "frame_end": int(frame_end),
-                        "signal_signature": str(getattr(graph, "signal_signature", "") or ""),
-                    },
-                    sort_keys=True,
-                    default=str,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-                sig = int.from_bytes(hashlib.blake2b(sig_seed, digest_size=4).digest(), byteorder="big")
-                npz_path = os.path.join(cache_dir, f"ace_bake_{sig:08x}.npz")
-                payload: Dict[str, np.ndarray] = {}
-                for idx, (attr_key, arr) in enumerate(baked_arrays.items()):
-                    npz_key = f"a{idx}"
-                    payload[npz_key] = arr
-                    npz_keys[attr_key] = npz_key
-                np.savez_compressed(npz_path, **payload)
-                values_store = {}
-            except Exception as e:
-                npz_path = ""
-                npz_keys = {}
-                values_store = dict(baked_arrays)
-                utils.log_throttled("bake_spill", f"Could not spill bake cache to disk: {e}", "WARNING", min_interval=0.0)
-
-        self._bake_cache[str(src_uid)] = {
-            "signal_signature": str(getattr(graph, "signal_signature", "") or ""),
-            "block_size": int(getattr(graph, "block_size", 0)),
-            "frame_start": frame_start,
-            "frame_end": frame_end,
-            "values": values_store,
-            "npz_path": npz_path,
-            "npz_keys": npz_keys,
-            "bake_bytes": total_bytes,
-            "filepath": filepath,
-            "mtime": self._safe_file_mtime(filepath),
-        }
-
-        with utils.logged_errors("bake.BakeManager._finalise_bake_arrays"):
-            source["ace_bake_status"] = "done"
-            source["ace_bake_error"] = ""
-            source["ace_bake_progress"] = 1.0
-            source["ace_bake_frame_start"] = frame_start
-            source["ace_bake_frame_end"] = frame_end
-            source["ace_bake_samples"] = max(frame_end - frame_start + 1, 0)
-
-        # Reset runtime tasks after offline bake so live playback state remains stable.
-        try:
-            if scene is not None:
-                self.engine.compiler.compile_scene_frontends(scene, preferred_tree=target_tree)
-        except Exception as e:
-            utils.log_throttled("bake_recompile", f"Post-bake recompile failed: {e}", "ERROR", min_interval=0.0)
-        finally:
-            self._bake_jobs.pop(str(src_uid), None)
+        series: Dict[str, np.ndarray] = {}
+        for key, values in dict(payload.get("values") or {}).items():
+            if values:
+                series[key] = np.asarray(values, dtype=np.float32)
+        # Output keys are signal identities: a curve stays right for its key whatever was edited
+        # meanwhile, so nothing is discarded here.
+        self.store.write(
+            str(src_uid), frame_start, frame_end, series, dict(job.get("types") or {}),
+            dict(payload.get("identity") or {}),
+        )
+        self.layout()
+        self._set_source_status(
+            job,
+            status="done",
+            error="",
+            progress=1.0,
+            frame_start=frame_start,
+            frame_end=frame_end,
+            samples=max(frame_end - frame_start + 1, 0),
+        )
+        # The controllers are not baked: a render reads their simulation cache, as for any
+        # simulation (nodes/geometry/controllers.py).
 
     def flush_bake_results(self) -> None:
         """Drain completed async bake events and write results on the main thread."""
@@ -240,34 +159,37 @@ class BakeManager:
                 kind = str(event[0] or "")
                 src_uid = str(event[1] or "")
                 payload = event[2]
-                if not src_uid:
-                    continue
                 job = self._bake_jobs.get(src_uid)
-                source = job.get("source") if isinstance(job, dict) else None
-
+                if not src_uid or not isinstance(job, dict):
+                    continue
                 if kind == "progress":
-                    if source is not None:
-                        with utils.logged_errors("bake.BakeManager.flush_bake_results"):
-                            source["ace_bake_progress"] = float(max(0.0, min(float(payload), 1.0)))
+                    self._set_source_status(job, progress=float(max(0.0, min(float(payload), 1.0))))
                     continue
-
                 if kind == "error":
-                    if source is not None:
-                        with utils.logged_errors("bake.BakeManager.flush_bake_results#2"):
-                            source["ace_bake_status"] = "error"
-                            source["ace_bake_error"] = str(payload or "Bake failed.")
                     self._bake_jobs.pop(src_uid, None)
+                    for task in (job.get("tasks") or {}).values():
+                        close_task(task)
+                    self._set_source_status(job, status="error", error=str(payload or "Bake failed."))
                     continue
-
                 if kind == "done" and isinstance(payload, dict):
-                    self._finalise_bake_arrays(src_uid, payload)
+                    self._finalise(src_uid, payload)
         except queue.Empty:
             pass
         except Exception as exc:
             utils.note_swallowed("bake.BakeManager.flush_bake_results#3", exc)
 
-    def bake_source_to_cache(self, source, tree=None, scene=None):
-        """Precompute stream/spec outputs for a file source and cache them in memory."""
+    def missing_keys(self, graph: ACEAudioGraph, frame_start: int, frame_end: int) -> List[str]:
+        """The outputs of *graph* with no curve in its store over the range."""
+        view = self.store.read(str(getattr(graph, "source_uid", "") or ""))
+        if view is None or view.frame_start != int(frame_start) or view.frame_end != int(frame_end):
+            return list(graph.output_attr_keys)
+        return [key for key in graph.output_attr_keys if key not in view.series]
+
+    def bake_source_to_cache(self, source, tree=None, scene=None, keys: Optional[Iterable[str]] = None):
+        """Bake a file source's outputs over the scene's frame range, on a thread.
+
+        With *keys*, only those outputs (the others keep their curves); without, every output.
+        """
         if not source or getattr(source, "source_type", "") != "FILE":
             return False
         if scene is None:
@@ -304,61 +226,60 @@ class BakeManager:
                 source["ace_bake_status"] = "error"
                 source["ace_bake_error"] = "Source graph unavailable."
             return False
-        if not graph.output_attr_keys:
+        output_attr_keys = [k for k in (keys if keys is not None else graph.output_attr_keys) if k in graph.output_attr_keys]
+        if not output_attr_keys:
             with utils.logged_errors("bake.BakeManager.bake_source_to_cache#3"):
-                source["ace_bake_status"] = "error"
-                source["ace_bake_error"] = "No stream/spec outputs to bake."
-            return False
+                source["ace_bake_status"] = "error" if keys is None else "done"
+                source["ace_bake_error"] = "No stream/spec outputs to bake." if keys is None else ""
+            return keys is not None
 
         frame_start = int(getattr(scene, "frame_start", 1))
         frame_end = int(getattr(scene, "frame_end", frame_start))
         if frame_end < frame_start:
             frame_start, frame_end = frame_end, frame_start
         total_frames = max(frame_end - frame_start + 1, 1)
-        output_attr_keys = list(graph.output_attr_keys)
 
         with utils.logged_errors("bake.BakeManager.bake_source_to_cache#4"):
             source["ace_bake_status"] = "baking"
             source["ace_bake_error"] = ""
             source["ace_bake_progress"] = 0.0
 
-        prev_entry = self._bake_cache.get(src_uid)
-        if isinstance(prev_entry, dict):
-            self._cleanup_bake_entry(prev_entry)
-
+        fresh = self.engine.compiler.fresh_graph_copy(graph)
+        output_defs = getattr(self.engine.writer, "output_defs", {}) or {}
+        cancel = threading.Event()
         self._bake_jobs[str(src_uid)] = {
-            "source": source,
-            "graph": graph,
-            "scene": scene,
-            "target_tree": target_tree,
+            "source_uid": str(src_uid),
+            "scene_name": str(getattr(scene, "name", "") or ""),
             "filepath": filepath,
             "frame_start": int(frame_start),
             "frame_end": int(frame_end),
+            "types": {k: str((output_defs.get(k) or {}).get("type", "FLOAT") or "FLOAT") for k in output_attr_keys},
+            "tasks": fresh.tasks,
+            "cancel": cancel,
         }
-
-        engine_ref = self
+        frame_runner = self.engine.frame
+        result_queue = self._bake_result_queue
 
         def _bake_worker():
             baked_values: Dict[str, List[Any]] = {k: [] for k in output_attr_keys}
             try:
+                identity = file_identity(filepath)
                 for i, frame_idx in enumerate(range(frame_start, frame_end + 1)):
-                    frame_results = engine_ref.engine.frame._collect_graph_results_for_frame(graph, frame_idx)
+                    if cancel.is_set():
+                        return
+                    frame_results = frame_runner._collect_graph_results_for_frame(fresh, frame_idx, attr_keys=output_attr_keys)
                     for attr_key in output_attr_keys:
                         baked_values[attr_key].append(
-                            frame_results.get(attr_key, engine_ref.engine.frame._zero_value_for_attr(attr_key))
+                            frame_results.get(attr_key, frame_runner._zero_value_for_attr(attr_key))
                         )
-                    with utils.logged_errors("bake.BakeManager.bake_source_to_cache._bake_worker"):
-                        engine_ref._bake_result_queue.put_nowait(
-                            ("progress", str(src_uid), float(i + 1) / float(total_frames))
-                        )
+                    if (i % 32) == 0 or frame_idx == frame_end:
+                        result_queue.put_nowait(("progress", str(src_uid), float(i + 1) / float(total_frames)))
             except Exception as exc:
-                utils.note_swallowed("bake.BakeManager.bake_source_to_cache._bake_worker#2", exc)
-                with utils.logged_errors("bake.BakeManager.bake_source_to_cache._bake_worker#3"):
-                    engine_ref._bake_result_queue.put_nowait(("error", str(src_uid), str(exc)))
+                utils.note_swallowed("bake.BakeManager.bake_source_to_cache._bake_worker", exc)
+                result_queue.put_nowait(("error", str(src_uid), str(exc)))
                 return
-
-            with utils.logged_errors("bake.BakeManager.bake_source_to_cache._bake_worker#4"):
-                engine_ref._bake_result_queue.put_nowait(("done", str(src_uid), baked_values))
+            if not cancel.is_set():
+                result_queue.put_nowait(("done", str(src_uid), {"values": baked_values, "identity": identity}))
 
         t = threading.Thread(target=_bake_worker, name=f"ACE_BakeWorker_{src_uid}", daemon=True)
         t.start()
