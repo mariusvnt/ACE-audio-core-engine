@@ -21,6 +21,17 @@ Open problems (they need a window, so they are checked by hand):
   - Under *Sync to Audio*, a heavy scene dropping frames: Transient and Loudness in LUFS follow playback without the stutter of a replay (background Blender can't play, so dropped frames are only unit-tested).
   - An F12 animation render to FFmpeg with an audio codec, with Lock Interface on and off, while a band preview is compiled in: the video has the sound.
 
+Performance (found 2026-12-03, not fixed):
+
+- **Every frame change hashes every Geometry Nodes tree in the scene, even one without any ACE node.** It cost 15.5 ms per frame change (median, up to 31 ms), half a 30 fps budget, in a scene that doesn't use ACE.
+  - **How it was measured:** a scene with one large Geometry Nodes modifier (a particle simulation of 27 trees, about 6 500 nodes and links) and no ACE node, with the modifier disabled. Blender 5.2, ACE 0.5.0. With ACE's handlers detached, a frame change took 0.02 ms. Called again on the same frame, the handler took 0.008 ms: the cost appears only when the frame changes.
+  - **Where the time goes:** `frame_change_handler` → `FrameRunner._sync_runtime_inputs` → `FrontendTracker._maybe_compile_dirty`, which runs `discover_scene_frontends` on every frame before it checks whether anything is dirty. For each Geometry Nodes modifier, discovery first calls `_modifier_bindings` → `relevant_inputs` → `definition` → `tree_content_signature`. That walks and hashes every node, socket and link of the tree and of its groups. Only then does `_register` call `tree_uses_ace` and drop the tree. `tree_content_signature` takes 88% of the handler's time, with 27 tree signatures per frame. The 0.25 s bootstrap retry in `frame_change_handler` runs the same discovery when no graph is compiled.
+  - **Fixes, cheapest first:**
+    1. In `discover_scene_frontends`, call `tree_uses_ace` before `_modifier_bindings`, since bindings matter only for a tree that gets registered. A tree without ACE then costs a walk of its nodes, with no hashing (about 2.4 ms here).
+    2. Don't discover on every frame. `_maybe_compile_dirty` needs discovery only when something is dirty or the set of frontends may have changed. Both come from edits, which `depsgraph_update_handler` already sees, so it can set a flag that the frame handler checks first.
+    3. `definition()` hashes the whole tree on every call just to check its cache. Instead, it could mark a tree stale only when the depsgraph reports an update to it, and re-hash only stale trees.
+  - **To check:** add a headless perf case with a large Geometry Nodes tree and no ACE node: a frame change with ACE's handlers stays within about 0.1 ms of one without them. Then check that a scene with ACE nodes still recompiles after an edit made during playback (commit 9fff188).
+
 Left from the time model:
 
 - **Downstream Bake nodes** record what ACE streams, and ACE bakes nothing for them: Python can't tell whether a native bake holds data. If Blender exposes that one day, ACE could bake its sources when a Bake node is baked, and release them when it is deleted.
